@@ -1,14 +1,32 @@
 # Spielzeit am PC (Azahar-Link, melonDS-Link)
 
-Beide Emulatoren schreiben die Spielzeit auf dem PC in **`%APPDATA%\3DS-Link\activity\`**
-(Linux/macOS: der allgemeine Datenordner, z. B. `~/.local/share/3DS-Link/activity/`).
+Beide Emulatoren schreiben die Spielzeit auf dem PC nach **`%APPDATA%\3DS-Link\`**
+(Linux/macOS: der allgemeine Datenordner, z. B. `~/.local/share/3DS-Link/`).
 Einstellung: Menü 3DS Link > Spielzeit > „Spielzeit auf diesem PC erfassen“ (Standard an).
-Der Ordner lässt sich über 3DS Link > Ordner öffnen > Spielzeit öffnen und in Dashboard-Link ziehen.
+
+```
+3DS-Link\
+  pc-id.txt              ← Kennung dieses PCs (16 Hex-Ziffern), einmal erzeugt
+  dashboard.html         ← von „Dashboard öffnen“ geschrieben (Dashboard mit allen Daten)
+  activity\
+    pc-<id>\             ← ein Ordner je PC; nur dieser PC schreibt hinein
+      pc.txt, titles.txt, azahar.bin, melonds.bin
+    3ds-<Konsolen-ID>\   ← ein Ordner je 3DS (Kopie vom 3DS, geplant)
+```
+
+Jeder Ordner gehört genau einem Gerät; alle anderen haben nur Kopien. Zusammenführen heißt:
+Ordner zusammenkopieren (z. B. `pc-…` eines zweiten PCs in `activity\`). Doppeltes zählt
+das Dashboard einmal. Die erste Version schrieb direkt in `activity\`; diese Dateien werden
+beim ersten Start in `pc-<id>\` verschoben (nur umbenannt).
+
+3DS Link > Spielzeit > **Dashboard öffnen** schreibt `dashboard.html` (Dashboard-Link mit allen
+Dateien aus `activity\` darin) und öffnet es im Browser – ohne Ordnerauswahl, auch offline.
+Ordner öffnen > Spielzeit öffnet `activity\`.
 
 | Datei | Inhalt |
 |---|---|
-| `pc.txt` | `id=` zufällige Kennung dieses PCs (einmal erzeugt, nicht ändern), `name=` Anzeigename (darf man ändern) |
-| `titles.txt` | `Title-ID<TAB>Name` jedes hier gespielten Spiels (Namen ohne 3DS) |
+| `pc.txt` | `id=` Kennung des PCs, `name=` Anzeigename (darf man ändern) |
+| `titles.txt` | `Title-ID<TAB>Name` jedes dort gespielten Spiels (Namen ohne 3DS) |
 | `azahar.bin` | Sitzungen in Azahar-Link |
 | `melonds.bin` | Sitzungen in melonDS-Link |
 
@@ -38,4 +56,4 @@ beginnt, wird nie angefasst.
   selbst eingetragen (Azahar-Link „Spielzeit auf dem 3DS eintragen“), zählt nur der Eintrag des 3DS.
 - Derselbe Ordner doppelt (z. B. eine Kopie) zählt einmal: Quelle + Title-ID + Start.
 
-Später (geplant): Übergabe an den 3DS (`sdmc:/3ds/3DS-Link/activity/pc/`) mit Whitelist.
+Geplant: Austausch zwischen 3DS und PCs beim Verbinden (siehe Plan) – gleiche Struktur auf der SD-Karte (`activity/3ds-<Konsolen-ID>/`, `activity/pc-<id>/`).
