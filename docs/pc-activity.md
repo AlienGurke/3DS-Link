@@ -50,10 +50,15 @@ umgewandelt). Danach Einträge, ältester zuerst, nur angehängt:
 | 0x16 | u16 | reserviert (0) |
 | 0x18 | u64 | mit Flag 1: Konsolen-ID dieses 3DS (0 = unbekannt) |
 
-Kommt der 3DS während des Spielens dazu oder geht weg, endet die Sitzung dort und eine neue
-beginnt. **Mit dem 3DS gespielt zählt als Spielzeit des 3DS** (im Dashboard bei dieser Konsole;
-ohne Konsolen-ID bei der einzigen vorhandenen). Hat der 3DS dasselbe Spiel selbst eingetragen
-(Azahar-Link: „Spielzeit im Aktivitätslog“), zählt nur sein Eintrag.
+**Spielzeit wird genau einmal festgehalten:** Ist der 3DS verbunden, spielt man auf dem 3DS
+(nur mit größerem Bild) – der Emulator sagt dem 3DS, welches Spiel läuft (`LINK_CMD_PLAYING`),
+und der 3DS trägt es in sein eigenes Aktivitätslog ein (3DS- und DS-Spiele). Der PC hält dann
+nichts fest. Ohne 3DS hält der PC die Zeit fest. Kommt der 3DS während des Spielens dazu oder
+geht weg, endet die Sitzung dort und eine neue beginnt.
+
+Nur wenn der 3DS es nicht selbst eintragen kann (ältere 3DS-App, ein Eintrag, der die Prüfung
+nicht bestanden hat), behält der PC die Sitzung mit Flag 1 und der Konsolen-ID – das Dashboard
+zählt sie bei diesem 3DS (ohne ID bei dem einzigen vorhandenen).
 
 Der Eintrag entsteht beim Start und wird alle 30 Sekunden, beim Pausieren und beim Beenden
 aktualisiert – nach einem Absturz fehlen also höchstens 30 Sekunden. Ein abgeschnittener
@@ -63,8 +68,8 @@ beginnt, wird nie angefasst.
 ## Im Dashboard
 
 - Jeder Emulator auf jedem PC ist eine eigene Quelle („Name · Azahar“), wählbar im Kopf.
-- Mit dem 3DS gespielt (Flag 1) zählt beim 3DS; hat er dasselbe Spiel innerhalb von ±3 Minuten
-  selbst eingetragen, zählt nur sein Eintrag.
+- Mit dem 3DS gespielt (Flag 1, nur als Ersatz) zählt beim 3DS; hat er dasselbe Spiel innerhalb
+  von ±3 Minuten selbst eingetragen, zählt nur sein Eintrag.
 - Derselbe Ordner doppelt (z. B. eine Kopie) zählt einmal: Quelle + Title-ID + Start.
 
 ## Austausch mit dem 3DS
