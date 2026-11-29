@@ -21,7 +21,7 @@ liest**. Sie reicht, um ein eigenes Dashboard oder Werkzeug dafür zu bauen.
 | `icons/<Title-ID>.smdh` | Icon-Datei eines Titels, der im Icon-Speicher fehlt (z. B. Homebrew) | 3DS Link (einmal je Titel) |
 | `console.txt` | von welcher Konsole (Modell, Kennung, Name – den darf man ändern) | 3DS Link (einmal) |
 
-Auf der SD-Karte liegen sie in `sdmc:/3ds/3DS-Link/activity/`. Die Spielzeit am PC hat einen eigenen Ordner: siehe [pc-activity.md](pc-activity.md).
+Auf der SD-Karte liegen sie in `sdmc:/3ds/3DS-Link/activity/3ds-<Konsolen-ID>/` (frühere Versionen: direkt in `activity/`; wird einmal verschoben). Die Spielzeit am PC hat einen eigenen Ordner: siehe [pc-activity.md](pc-activity.md).
 
 ## `playhistory.bin`
 

@@ -11,7 +11,7 @@ Einstellung: Menü 3DS Link > Spielzeit > „Spielzeit auf diesem PC erfassen“
   activity\
     pc-<id>\             ← ein Ordner je PC; nur dieser PC schreibt hinein
       pc.txt, titles.txt, azahar.bin, melonds.bin
-    3ds-<Konsolen-ID>\   ← ein Ordner je 3DS (Kopie vom 3DS, geplant)
+    3ds-<Konsolen-ID>\   ← ein Ordner je 3DS (Kopie vom 3DS)
 ```
 
 Jeder Ordner gehört genau einem Gerät; alle anderen haben nur Kopien. Zusammenführen heißt:
@@ -29,6 +29,10 @@ Ordner öffnen > Spielzeit öffnet `activity\`.
 | `titles.txt` | `Title-ID<TAB>Name` jedes dort gespielten Spiels (Namen ohne 3DS) |
 | `azahar.bin` | Sitzungen in Azahar-Link |
 | `melonds.bin` | Sitzungen in melonDS-Link |
+| `icons\<Title-ID>.smdh` | Icon eines in Azahar gespielten Spiels (aus dem Spiel, einmal je Titel) |
+| `icons\<Title-ID>.bnr` | Banner eines in melonDS gespielten DS-Spiels (Icon + Namen, die ersten 0x840 Bytes) |
+
+Die Icons bleiben auf deinen Geräten (PC, 3DS, Browser) – sie werden nirgends hochgeladen.
 
 ## `azahar.bin` / `melonds.bin`
 
@@ -56,4 +60,24 @@ beginnt, wird nie angefasst.
   selbst eingetragen (Azahar-Link „Spielzeit auf dem 3DS eintragen“), zählt nur der Eintrag des 3DS.
 - Derselbe Ordner doppelt (z. B. eine Kopie) zählt einmal: Quelle + Title-ID + Start.
 
-Geplant: Austausch zwischen 3DS und PCs beim Verbinden (siehe Plan) – gleiche Struktur auf der SD-Karte (`activity/3ds-<Konsolen-ID>/`, `activity/pc-<id>/`).
+## Austausch mit dem 3DS
+
+Auf der SD-Karte gilt dieselbe Struktur: `sdmc:/3ds/3DS-Link/activity/3ds-<Konsolen-ID>/`
+(die eigenen Dateien des 3DS – frühere Versionen schrieben direkt nach `activity/`, sie werden
+einmal verschoben) und `activity/pc-<id>/` (Kopien der PCs).
+
+Beim Verbinden meldet sich der Emulator mit `LINK_CMD_ACTIVITY` (Kennung + Name des PCs):
+
+- **Neuer PC:** Der 3DS fragt einmal: A – Ja, mein PC / B – Nein, fremder PC / X – Später
+  fragen. Die Antwort steht in `sdmc:/3ds/3DS-Link/pcs.txt`; ändern unter 3DS Link-Menü >
+  Spielzeit (A ändern, X Spielzeit des PCs löschen – danach tauscht er nichts aus).
+- **Mein PC:** Sein Ordner geht auf den 3DS (Emulator: „Spielzeit an den 3DS senden“, Standard
+  an). Mit „Alle Daten auf meine PCs kopieren“ am 3DS (Standard aus) kommen alle Ordner des 3DS
+  auf den PC. Kopien anderer Geräte werden weitergegeben, die weiter fortgeschrittene ersetzt
+  die andere (Dateien wachsen nur).
+- **Fremder PC:** nichts wird ausgetauscht; seine Kopien werden auf meinen PCs entfernt.
+
+Jeder Ordner gehört genau einem Gerät; in den eigenen Ordner des 3DS schreibt kein PC, in den
+eigenen Ordner eines PCs kein anderes Gerät. Hochgeladen wird als `<Datei>.part`, dann
+getauscht; Reste räumt der 3DS danach weg. Sicherheitskopien (`-initial`, `-copy`) bleiben auf
+der SD-Karte.
