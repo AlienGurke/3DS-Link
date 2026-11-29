@@ -36,17 +36,24 @@ Die Icons bleiben auf deinen Geräten (PC, 3DS, Browser) – sie werden nirgends
 
 ## `azahar.bin` / `melonds.bin`
 
-Alles Little Endian. Kopf 16 Bytes: `"3DSLPCPL"`, u32 Version (1), u32 Eintragsgröße (24).
-Danach Einträge, ältester zuerst, nur angehängt:
+Alles Little Endian. Kopf 16 Bytes: `"3DSLPCPL"`, u32 Version (2), u32 Eintragsgröße (32;
+Version 1 hatte 24 Bytes ohne Konsole – solche Dateien werden beim nächsten Spielstart
+umgewandelt). Danach Einträge, ältester zuerst, nur angehängt:
 
 | Offset | Typ | Inhalt |
 |---|---|---|
-| 0x00 | u64 | Title-ID. DS-Spiele (melonDS): `00048004` + Spielcode als ASCII, erster Buchstabe oben (z. B. `ADAE` → `0004800441444145`) |
+| 0x00 | u64 | Title-ID. DS-Spiele (melonDS): `00048004` + Spielcode als ASCII, erster Buchstabe oben (z. B. `ADAE` → `0004800441444145`) – so trägt sie auch der 3DS ein |
 | 0x08 | u32 | Start, Ortszeit des PCs in Sekunden seit 1.1.2000 (wie der 3DS zählt) |
 | 0x0C | u32 | gespielte Sekunden, ohne Pausen |
 | 0x10 | u32 | Spielcode (nur DS, sonst 0) |
-| 0x14 | u16 | Flags: 1 = ein 3DS war verbunden, 2 = normal beendet (fehlt nach einem Absturz) |
+| 0x14 | u16 | Flags: 1 = mit dem 3DS gespielt (die ganze Sitzung verbunden), 2 = normal beendet (fehlt nach einem Absturz) |
 | 0x16 | u16 | reserviert (0) |
+| 0x18 | u64 | mit Flag 1: Konsolen-ID dieses 3DS (0 = unbekannt) |
+
+Kommt der 3DS während des Spielens dazu oder geht weg, endet die Sitzung dort und eine neue
+beginnt. **Mit dem 3DS gespielt zählt als Spielzeit des 3DS** (im Dashboard bei dieser Konsole;
+ohne Konsolen-ID bei der einzigen vorhandenen). Hat der 3DS dasselbe Spiel selbst eingetragen
+(Azahar-Link: „Spielzeit im Aktivitätslog“), zählt nur sein Eintrag.
 
 Der Eintrag entsteht beim Start und wird alle 30 Sekunden, beim Pausieren und beim Beenden
 aktualisiert – nach einem Absturz fehlen also höchstens 30 Sekunden. Ein abgeschnittener
@@ -56,8 +63,8 @@ beginnt, wird nie angefasst.
 ## Im Dashboard
 
 - Jeder Emulator auf jedem PC ist eine eigene Quelle („Name · Azahar“), wählbar im Kopf.
-- Gespielt mit verbundenem 3DS (Flag 1): Hat der 3DS dasselbe Spiel innerhalb von ±3 Minuten
-  selbst eingetragen (Azahar-Link „Spielzeit auf dem 3DS eintragen“), zählt nur der Eintrag des 3DS.
+- Mit dem 3DS gespielt (Flag 1) zählt beim 3DS; hat er dasselbe Spiel innerhalb von ±3 Minuten
+  selbst eingetragen, zählt nur sein Eintrag.
 - Derselbe Ordner doppelt (z. B. eine Kopie) zählt einmal: Quelle + Title-ID + Start.
 
 ## Austausch mit dem 3DS
