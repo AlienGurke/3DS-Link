@@ -120,6 +120,9 @@ enum StrId
     S_C_NOCHANGE,
     S_M_PLAYLOG, S_PL_FAIL, S_PL_OK,
     S_ARC_OK, S_ARC_FAIL, S_C_HJUMP, S_C_HSET, S_ARC_BUSY, S_ARC_SAME,
+    S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
+    S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
+    S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
     S_COUNT
 };
 
@@ -162,6 +165,12 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Activity Log: %d new entries archived", "Activity Log archive: could not be written",
         "Time jump (games; left out of stats)", "Set the clock (correction)",
         "Activity Log: archiving... (first time: a few s)", "Activity Log: archive up to date",
+        "Play time", "Copy all data to my PCs", "PCs:", "exchanges", "exchanges nothing",
+        "No PC yet - it is asked when one connects", "A change  X delete its play time  B back",
+        "New PC: %s", "Exchange play time with this PC?", "Yes, my PC (take play time along)",
+        "No, someone else's PC (only play)", "Ask later",
+        "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
+        "Delete", "A / B / X: choose",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -202,6 +211,12 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Aktivitätslog: %d neue Einträge archiviert", "Aktivitätslog-Archiv: Schreiben fehlgeschlagen",
         "Zeitsprung (für Spiele, aus Statistik raus)", "Uhr stellen (Korrektur)",
         "Aktivitätslog wird gesichert... (1. Mal: paar Sek.)", "Aktivitätslog: Archiv aktuell",
+        "Spielzeit", "Alle Daten auf meine PCs kopieren", "PCs:", "tauscht aus", "tauscht nichts aus",
+        "Noch kein PC – gefragt wird beim Verbinden", "A ändern  X Spielzeit löschen  B zurück",
+        "Neuer PC: %s", "Spielzeit mit diesem PC austauschen?", "Ja, mein PC (Spielzeit mitnehmen)",
+        "Nein, fremder PC (nur spielen)", "Später fragen",
+        "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
+        "Löschen", "A / B / X: wählen",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -230,6 +245,9 @@ static const char* const g_strKeys[S_COUNT] = {
     "clock_hint", "clock_shift_hint", "clock_jump_line", "clock_block", "clock_nochange",
     "menu_playlog", "playlog_fail", "playlog_ok",
     "archive_ok", "archive_fail", "clock_head_jump", "clock_head_set", "archive_busy", "archive_same",
+    "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
+    "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
+    "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
 };
 /* the files carry a fingerprint of the built-in texts: when an app update
    changes a text, they are written anew (so the change shows up) */
@@ -489,7 +507,7 @@ static volatile bool g_menuOpen = true;      /* game list shown, input not sent 
 static volatile bool g_gameStarted = false;
 static char g_currentGame[128] = "";
 /* dialogs of the 3DS app itself (A / B), shown like the questions from melonDS */
-enum { LA_NONE, LA_RESUME, LA_SWITCH, LA_STOP, LA_QUIT, LA_RESTORE };
+enum { LA_NONE, LA_RESUME, LA_SWITCH, LA_STOP, LA_QUIT, LA_RESTORE, LA_NEWPC, LA_PCDEL };
 static volatile int g_localAsk = LA_NONE;
 static int g_switchIdx = 0;                      /* LA_SWITCH: the game to start */
 static int g_switchTab = 0;                      /* ... in this tab */
@@ -525,9 +543,134 @@ static volatile s64 g_pcLocalMs = 0;      /* the PC's local time (LinkOptionsExt
 static volatile u64 g_pcLocalAt = 0;      /* ... and our osGetTime when it came (0 = none) */
 static volatile bool g_jumpRefused = false;    /* a PC was turned away (time jump on) */
 static volatile bool g_clockOpen = false;
+static volatile bool g_timeOpen = false;   /* link menu > Play time */
+static int g_pcDelIdx = -1;               /* the PC whose play time is to be deleted */
 /* play time in the Activity Log (setting, off by default): a game played on the PC is
    noted as played on this 3DS (see playLogTick) */
 static bool g_playLog = false;
+/* play time exchange with the PCs (docs/pc-activity.md): which PCs are "mine" (their play
+   time comes along, and with g_copyToPc everything goes to them) or someone else's (nothing
+   is exchanged). Kept in sdmc:/3ds/3DS-Link/pcs.txt (outside "activity": not copied). */
+#define PCS_FILE "sdmc:/3ds/3DS-Link/pcs.txt"
+#define MAX_PCS 32
+enum { PC_MINE = 1, PC_FOREIGN = 2 };
+typedef struct { char id[17]; char name[40]; u8 state; } KnownPc;
+static KnownPc g_pcs[MAX_PCS];
+static int g_pcCount = 0;
+static bool g_copyToPc = false;               /* "Copy all data to my PCs" (off by default) */
+static char g_arcName[24] = "";               /* this console's folder: "3ds-<id>" */
+static volatile bool g_arcBusy;               /* the archive is being brought up to date */
+/* a new PC waits for the question (A mine, B someone else's, X later) */
+static volatile bool g_pcAskPending = false;
+static char g_pcAskId[17], g_pcAskName[40];
+static char g_pcLater[8][17];                 /* "ask later": not asked again in this run */
+static int g_pcLaterCount = 0;
+
+static void loadPcs(void)
+{
+    g_pcCount = 0;
+    FILE* f = fopen(PCS_FILE, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f) && g_pcCount < MAX_PCS)
+    {
+        line[strcspn(line, "\r\n")] = 0;
+        char* t1 = strchr(line, '\t');
+        if (!t1 || t1 - line != 16) continue;
+        char* t2 = strchr(t1 + 1, '\t');
+        KnownPc* p = &g_pcs[g_pcCount];
+        memcpy(p->id, line, 16);
+        p->id[16] = 0;
+        p->state = (u8)atoi(t1 + 1);
+        if (p->state != PC_MINE && p->state != PC_FOREIGN) continue;
+        snprintf(p->name, sizeof(p->name), "%s", t2 ? t2 + 1 : "PC");
+        g_pcCount++;
+    }
+    fclose(f);
+}
+
+static void savePcs(void)
+{
+    FILE* f = fopen(PCS_FILE ".tmp", "w");
+    if (!f) return;
+    fprintf(f, "# 3DS Link: PCs for the play time exchange - id, 1 = mine / 2 = someone else's, name\n");
+    for (int i = 0; i < g_pcCount; i++) fprintf(f, "%s\t%d\t%s\n", g_pcs[i].id, g_pcs[i].state, g_pcs[i].name);
+    if (fclose(f) != 0) { remove(PCS_FILE ".tmp"); return; }
+    remove(PCS_FILE);
+    rename(PCS_FILE ".tmp", PCS_FILE);
+}
+
+static int findPc(const char* id)
+{
+    for (int i = 0; i < g_pcCount; i++)
+        if (!strcmp(g_pcs[i].id, id)) return i;
+    return -1;
+}
+
+/* the answer to the question (A/B); a new PC is added */
+static void setPcState(const char* id, const char* name, u8 state)
+{
+    int i = findPc(id);
+    if (i < 0)
+    {
+        if (g_pcCount >= MAX_PCS) return;
+        i = g_pcCount++;
+        snprintf(g_pcs[i].id, sizeof(g_pcs[i].id), "%s", id);
+    }
+    if (name && *name) snprintf(g_pcs[i].name, sizeof(g_pcs[i].name), "%s", name);
+    g_pcs[i].state = state;
+    savePcs();
+}
+
+/* a folder with everything in it, gone (only the play time folders use this) */
+static void removeTree(const char* path)
+{
+    DIR* d = opendir(path);
+    if (d)
+    {
+        struct dirent* e;
+        char sub[256];
+        while ((e = readdir(d)) != NULL)
+        {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
+            struct stat st;
+            if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode)) removeTree(sub);
+            else remove(sub);
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
+/* "Delete its play time": the PC's folder goes, and it stops exchanging (else another of
+   my PCs would bring its copy back) */
+static void deletePcData(int i)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "sdmc:/3ds/3DS-Link/activity/pc-%s", g_pcs[i].id);
+    removeTree(path);
+    g_pcs[i].state = PC_FOREIGN;
+    savePcs();
+}
+
+/* leftovers of uploads ("*.part": the PC writes a file there, then swaps it in) */
+static void removeParts(const char* path, int depth)
+{
+    DIR* d = opendir(path);
+    if (!d) return;
+    struct dirent* e;
+    char sub[256];
+    while ((e = readdir(d)) != NULL)
+    {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
+        size_t l = strlen(e->d_name);
+        if (e->d_type == DT_DIR) { if (depth < 2) removeParts(sub, depth + 1); }
+        else if (l > 5 && !strcmp(e->d_name + l - 5, ".part")) remove(sub);
+    }
+    closedir(d);
+}
 static u64 g_playLogOpen = 0;             /* the game noted as started, not yet as ended */   /* the clock screen (link menu > Clock) */
 static volatile u32 g_sockGen = 0;               /* bumped after waking up: sockets are made anew */
 static volatile bool g_netPause = false;         /* the socket service is being restarted: hands off */
@@ -2451,6 +2594,67 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
+    case LINK_CMD_ACTIVITY:
+    {
+        if (h->len < 1) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+        if (payload[0] == LINK_ACT_DONE)
+        {
+            removeParts("sdmc:/3ds/3DS-Link/activity", 0);
+            return sendResponse(fd, h, LINK_OK, NULL, 0);
+        }
+        if (payload[0] != LINK_ACT_HELLO || h->len < 18 || 18u + payload[17] > h->len)
+            return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+        char id[17], name[40];
+        for (int i = 0; i < 16; i++)
+        {
+            char c = (char)payload[1 + i];
+            if (c >= 'a' && c <= 'f') c -= 32;
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+            id[i] = c;
+        }
+        id[16] = 0;
+        int nl = payload[17] < sizeof(name) - 1 ? payload[17] : (int)sizeof(name) - 1;
+        memcpy(name, payload + 18, nl);
+        name[nl] = 0;
+        for (char* c = name; *c; c++) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
+
+        LightLock_Lock(&g_lock);
+        u32 state = LINK_ACT_ASKING;
+        int i = findPc(id);
+        if (i >= 0)
+        {
+            state = g_pcs[i].state == PC_MINE ? LINK_ACT_MINE : LINK_ACT_FOREIGN;
+            if (name[0] && strcmp(g_pcs[i].name, name) != 0) setPcState(id, name, g_pcs[i].state);
+        }
+        else
+        {
+            for (int k = 0; k < g_pcLaterCount; k++)
+                if (!strcmp(g_pcLater[k], id)) state = LINK_ACT_LATER;
+            if (state == LINK_ACT_ASKING && !g_pcAskPending)
+            {
+                snprintf(g_pcAskId, sizeof(g_pcAskId), "%s", id);
+                snprintf(g_pcAskName, sizeof(g_pcAskName), "%s", name[0] ? name : "PC");
+                g_pcAskPending = true;
+            }
+        }
+        u32 flags = (g_copyToPc ? LINK_ACT_COPYALL : 0) | (g_arcBusy ? LINK_ACT_BUSY : 0);
+        u8* o = g_outbuf;
+        memcpy(o, &state, 4);
+        memcpy(o + 4, &flags, 4);
+        u8 an = (u8)strlen(g_arcName);
+        o[8] = an;
+        memcpy(o + 9, g_arcName, an);
+        u32 used = 9u + an;
+        u16 count = 0;
+        u32 countAt = used;
+        used += 2;
+        for (int k = 0; k < g_pcCount; k++)
+            if (g_pcs[k].state == PC_FOREIGN) { memcpy(o + used, g_pcs[k].id, 16); used += 16; count++; }
+        memcpy(o + countAt, &count, 2);
+        LightLock_Unlock(&g_lock);
+        return sendResponse(fd, h, LINK_OK, o, used);
+    }
+
     default:
         return sendResponse(fd, h, LINK_ERR_BADCMD, NULL, 0);
     }
@@ -3559,13 +3763,13 @@ static void inputThread(void* arg)
 
         /* C-stick down opens/closes the game list */
         bool dialog = g_askActive || g_localAsk != LA_NONE;
-        bool capture = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || dialog;
+        bool capture = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen || dialog;
         /* with a 3DS game (Azahar) the C-stick belongs to the game */
         bool native = NATIVE();
         if ((down & KEY_CSTICK_UP) && !dialog && !native) g_zoom = !g_zoom;
         if ((down & KEY_CSTICK_DOWN) && !dialog && !native)
         {
-            if (!g_menuOpen) { g_menuOpen = true; g_linkMenuOpen = false; g_bakOpen = false; g_clockOpen = false; }
+            if (!g_menuOpen) { g_menuOpen = true; g_linkMenuOpen = false; g_bakOpen = false; g_clockOpen = false; g_timeOpen = false; }
             else if (g_gameStarted) g_menuOpen = false;
         }
         else if (capture)
@@ -3910,6 +4114,7 @@ static void loadConfig(void)
         else if (sscanf(line, "penaltydays=%d", &v) == 1) g_penaltyDays = v >= 1 && v <= 30 ? v : 3;
         else if (sscanf(line, "clockshift=%d", &v) == 1) g_clockShiftH = v >= -12 && v <= 14 ? v : 0;
         else if (sscanf(line, "playlog=%d", &v) == 1) g_playLog = v != 0;
+        else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
         else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR : LINK_CLIENT_MELONDS;
@@ -3943,6 +4148,7 @@ static void saveConfig(void)
     fprintf(f, "penaltydays=%d\n", g_penaltyDays);
     fprintf(f, "clockshift=%d\n", g_clockShiftH);
     fprintf(f, "playlog=%d\n", g_playLog ? 1 : 0);
+    fprintf(f, "copytopc=%d\n", g_copyToPc ? 1 : 0);
     fprintf(f, "playlogopen=%llx\n", (unsigned long long)g_playLogOpen);
     fprintf(f, "lang=%d\n", g_lang);
     fprintf(f, "client=%d\n", (int)g_client);
@@ -4319,10 +4525,17 @@ static void playLogTick(bool on, u64 gameTid)
    into a file that only grows - the 3DS overwrites its oldest ones once 73000 are full.
    clock.txt notes the time jumps made here (an evaluation takes them out), titles.txt the
    names of the titles. Only reading from the 3DS. */
-#define ARC_DIR "sdmc:/3ds/3DS-Link/activity"
-#define ARC_FILE ARC_DIR "/playhistory.bin"
-#define ARC_COPY ARC_DIR "/playhistory-copy.bin"
-#define ARC_CLOCK ARC_DIR "/clock.txt"
+/* activity/3ds-<console id>/ holds this console's files, activity/pc-<id>/ and other
+   3ds-<id>/ folders are copies from PCs (docs/pc-activity.md) */
+#define ARC_ROOT "sdmc:/3ds/3DS-Link/activity"
+static char g_arcDir[96] = ARC_ROOT;   /* set by archiveInit */
+static const char* arcJoin(char* buf, const char* name)
+{
+    snprintf(buf, 160, "%s/%s", g_arcDir, name);
+    return buf;
+}
+/* a path in this console's folder (the buffer lives until the end of the block) */
+#define ARC(name) arcJoin((char[160]){0}, name)
 #define ARC_OVERLAP 32
 static const u8 ARC_MAGIC[8] = { '3', 'D', 'S', 'P', 'L', 'A', 'Y', 0 };
 static s64 g_arcCount = -1;   /* entries in the archive after the last sync, -1: unknown */
@@ -4330,9 +4543,9 @@ static s64 g_arcCount = -1;   /* entries in the archive after the last sync, -1:
 /* a second copy next to it (new file, then renamed over the old copy) */
 static void archiveCopy(void)
 {
-    FILE* in = fopen(ARC_FILE, "rb");
+    FILE* in = fopen(ARC("playhistory.bin"), "rb");
     if (!in) return;
-    FILE* out = fopen(ARC_COPY ".tmp", "wb");
+    FILE* out = fopen(ARC("playhistory-copy.bin.tmp"), "wb");
     bool ok = out != NULL;
     static u8 buf[16384];
     size_t n;
@@ -4341,10 +4554,10 @@ static void archiveCopy(void)
     if (out && fclose(out) != 0) ok = false;
     if (ok)
     {
-        remove(ARC_COPY);
-        rename(ARC_COPY ".tmp", ARC_COPY);
+        remove(ARC("playhistory-copy.bin"));
+        rename(ARC("playhistory-copy.bin.tmp"), ARC("playhistory-copy.bin"));
     }
-    else remove(ARC_COPY ".tmp");
+    else remove(ARC("playhistory-copy.bin.tmp"));
 }
 
 /* appends what the 3DS has that the archive has not yet: finds the archive's last 32
@@ -4353,14 +4566,15 @@ static void archiveCopy(void)
 static int archiveSync(void)
 {
     mkdir("sdmc:/3ds/3DS-Link", 0777);
-    mkdir(ARC_DIR, 0777);
+    mkdir(ARC_ROOT, 0777);
+    mkdir(g_arcDir, 0777);
     s32 size = -1;
     if (R_FAILED(playHistoryWord(IPC_MakeHeader(0x809, 0, 0), &size)) || size < 0 || size > PLAY_RING)
         return -1;
     PlayEntry* ring = (PlayEntry*)malloc(sizeof(PlayEntry) * (size ? size : 1));
     if (!ring) return -1;
     s64 count = 0;
-    FILE* f = fopen(ARC_FILE, "r+b");
+    FILE* f = fopen(ARC("playhistory.bin"), "r+b");
     if (f)
     {
         u8 h[16];
@@ -4375,7 +4589,7 @@ static int archiveSync(void)
     }
     else
     {
-        f = fopen(ARC_FILE, "w+b");
+        f = fopen(ARC("playhistory.bin"), "w+b");
         u32 head[2] = { 1, 12 };   /* version, entry size */
         if (!f || fwrite(ARC_MAGIC, 1, 8, f) != 8 || fwrite(head, 4, 2, f) != 2)
         {
@@ -4435,7 +4649,7 @@ static int archiveSync(void)
 /* a line in clock.txt: "<kind> <entry number> ..." (see the doc) */
 static void archiveClockNote(const char* fmt, ...)
 {
-    FILE* f = fopen(ARC_CLOCK, "a");
+    FILE* f = fopen(ARC("clock.txt"), "a");
     if (!f) return;
     va_list a;
     va_start(a, fmt);
@@ -4516,11 +4730,11 @@ static int archiveSysFile(const u32* saves, int nsaves, const char* file, const 
     for (i = 0; i < nsaves && R_FAILED(r); i++) r = sysSaveRead(saves[i], file, &data, &size);
     if (R_FAILED(r)) { playCheckLog("%s: not readable (%08lX)\n", file, (unsigned long)r); return -1; }
     char path[128];
-    snprintf(path, sizeof(path), ARC_DIR "/%s-initial.dat", base);
+    snprintf(path, sizeof(path), "%s/%s-initial.dat", g_arcDir, base);
     FILE* f = fopen(path, "rb");
     if (f) fclose(f);
     else writeIfChanged(path, data, size);
-    snprintf(path, sizeof(path), ARC_DIR "/%s.dat", base);
+    snprintf(path, sizeof(path), "%s/%s.dat", g_arcDir, base);
     bool changed = writeIfChanged(path, data, size);
     playCheckLog("%s (save %08lX): %lu bytes, %s\n", file, (unsigned long)saves[i - 1], (unsigned long)size,
                  changed ? "saved" : "unchanged");
@@ -4541,16 +4755,16 @@ static void archiveSysFiles(void)
        also notes when each title was last shown, which changes with every start) */
     u8 before[8200];
     bool had = false, haveIdb = false;
-    FILE* f = fopen(ARC_DIR "/idbt.dat", "rb");
+    FILE* f = fopen(ARC("idbt.dat"), "rb");
     if (f) { had = fread(before, 1, sizeof(before), f) == sizeof(before); fclose(f); }
-    f = fopen(ARC_DIR "/idb.dat", "rb");
+    f = fopen(ARC("idb.dat"), "rb");
     if (f) { haveIdb = true; fclose(f); }
     archiveSysFile(home, 1, "/idbt.dat", "idbt");
     bool newTitle = !had || !haveIdb;
     if (!newTitle)
     {
         u8 now[8200];
-        f = fopen(ARC_DIR "/idbt.dat", "rb");
+        f = fopen(ARC("idbt.dat"), "rb");
         if (f && fread(now, 1, sizeof(now), f) == sizeof(now))
             for (int i = 0; i < 512 && !newTitle; i++)
                 newTitle = memcmp(before + 8 + i * 16, now + 8 + i * 16, 8) != 0;   /* the title id */
@@ -4566,7 +4780,6 @@ static void archiveSysFiles(void)
    every title in the Activity Log app's library and every title in the archive's entries
    that are new since the last time (icons/scanned.txt). Titles that are not installed
    (any more) have none; they are tried again at the next start - a failed open is quick. */
-#define ARC_ICONS ARC_DIR "/icons"
 static bool iconRead(u64 tid, u8* smdh)
 {
     static const FS_MediaType media[3] = { MEDIATYPE_SD, MEDIATYPE_NAND, MEDIATYPE_GAME_CARD };
@@ -4600,7 +4813,7 @@ static void archiveIcons(void)
         for (int i_ = 0; i_ < nw && !have_; i_++) have_ = want[i_] == t_; \
         if (!have_ && nw < 1024) want[nw++] = t_; } while (0)
     /* the Activity Log app's library: 256 x 24 bytes from 0xC3510, title id first */
-    FILE* f = fopen(ARC_DIR "/pld.dat", "rb");
+    FILE* f = fopen(ARC("pld.dat"), "rb");
     if (f)
     {
         static u8 lib[256 * 24];
@@ -4614,12 +4827,12 @@ static void archiveIcons(void)
         fclose(f);
     }
     /* entries of the archive not looked at yet */
-    mkdir(ARC_ICONS, 0777);
+    mkdir(ARC("icons"), 0777);
     unsigned long long scanned = 0;
-    f = fopen(ARC_ICONS "/scanned.txt", "r");
+    f = fopen(ARC("icons/scanned.txt"), "r");
     if (f) { if (fscanf(f, "%llu", &scanned) != 1) scanned = 0; fclose(f); }
     unsigned long long total = scanned;
-    f = fopen(ARC_FILE, "rb");
+    f = fopen(ARC("playhistory.bin"), "rb");
     if (f)
     {
         fseek(f, 0, SEEK_END);
@@ -4636,7 +4849,7 @@ static void archiveIcons(void)
     /* without the ones in the HOME Menu's icon cache and the ones done before */
     static u8 idx[8 + 512 * 16];
     bool haveIdx = false;
-    f = fopen(ARC_DIR "/idbt.dat", "rb");
+    f = fopen(ARC("idbt.dat"), "rb");
     if (f) { haveIdx = fread(idx, 1, sizeof(idx), f) == sizeof(idx); fclose(f); }
     static u8 smdh[0x36C0];
     int added = 0, missing = 0;
@@ -4646,13 +4859,13 @@ static void archiveIcons(void)
         for (int s = 0; haveIdx && s < 512 && !known; s++) known = memcmp(idx + 8 + s * 16, &want[i], 8) == 0;
         if (known) continue;
         char path[128];
-        snprintf(path, sizeof(path), ARC_ICONS "/%016llX.smdh", (unsigned long long)want[i]);
+        snprintf(path, sizeof(path), "%s/icons/%016llX.smdh", g_arcDir, (unsigned long long)want[i]);
         struct stat st;
         if (stat(path, &st) == 0) continue;
         if (!iconRead(want[i], smdh)) { missing++; continue; }
         if (writeIfChanged(path, smdh, sizeof(smdh))) added++;
     }
-    f = fopen(ARC_ICONS "/scanned.txt", "w");
+    f = fopen(ARC("icons/scanned.txt"), "w");
     if (f) { fprintf(f, "%llu\n", total); fclose(f); }
     playCheckLog("icons: %d titles looked at, %d new, %d not installed\n", nw, added, missing);
 }
@@ -4696,7 +4909,7 @@ static int archiveSteps(void)
     memcpy(out + 8, head, 8);
     /* what is there already (day d at 16 + d * recSize) */
     u32 have = 0;
-    FILE* f = fopen(ARC_DIR "/steps.bin", "rb");
+    FILE* f = fopen(ARC("steps.bin"), "rb");
     if (f)
     {
         u8 h[16];
@@ -4758,10 +4971,10 @@ static int archiveSteps(void)
     if (total > 0)
     {
         size_t len = 16 + (size_t)total * recSize;
-        FILE* fi = fopen(ARC_DIR "/steps-initial.bin", "rb");
+        FILE* fi = fopen(ARC("steps-initial.bin"), "rb");
         if (fi) fclose(fi);
-        else writeIfChanged(ARC_DIR "/steps-initial.bin", out, (u32)len);
-        bool changed = writeIfChanged(ARC_DIR "/steps.bin", out, (u32)len);
+        else writeIfChanged(ARC("steps-initial.bin"), out, (u32)len);
+        bool changed = writeIfChanged(ARC("steps.bin"), out, (u32)len);
         playCheckLog("steps: %lu days (from day %lu asked again, %lu requests of %lu days), %s\n",
                      (unsigned long)total, (unsigned long)from, (unsigned long)asked, (unsigned long)chunk,
                      changed ? "saved" : "unchanged");
@@ -4776,7 +4989,7 @@ static int archiveSteps(void)
    changed by hand. */
 static void archiveConsole(void)
 {
-    FILE* f = fopen(ARC_DIR "/console.txt", "r");
+    FILE* f = fopen(ARC("console.txt"), "r");
     if (f) { fclose(f); return; }
     static const char* const models[] = { "3DS", "3DS XL", "New 3DS", "2DS", "New 3DS XL", "New 2DS XL" };
     u8 model = 0xFF;
@@ -4787,11 +5000,62 @@ static void archiveConsole(void)
         CFGU_GenHashConsoleUnique(0x3D5A, &hash);   /* differs per console, says nothing else */
         cfguExit();
     }
-    f = fopen(ARC_DIR "/console.txt", "w");
+    f = fopen(ARC("console.txt"), "w");
     if (!f) return;
     const char* m = model < 6 ? models[model] : "?";
     fprintf(f, "model=%s\nid=%016llX\nname=%s\n", m, (unsigned long long)hash, m);
     fclose(f);
+}
+
+/* this console's folder: activity/3ds-<id>. The id is the one in console.txt (as written
+   by earlier versions), else made from the console like there. The first versions wrote
+   straight into activity/: those files are moved (only renamed) - the other folders
+   (pc-..., 3ds-... of other consoles) stay. */
+static void archiveInit(void)
+{
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/3DS-Link", 0777);
+    mkdir(ARC_ROOT, 0777);
+    unsigned long long id = 0;
+    FILE* f = fopen(ARC_ROOT "/console.txt", "r");
+    if (f)
+    {
+        char line[96];
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "id=%llx", &id) == 1) break;
+        fclose(f);
+    }
+    if (id == 0 && R_SUCCEEDED(cfguInit()))
+    {
+        u64 hash = 0;
+        CFGU_GenHashConsoleUnique(0x3D5A, &hash);
+        cfguExit();
+        id = hash;
+    }
+    snprintf(g_arcName, sizeof(g_arcName), "3ds-%016llX", id);
+    snprintf(g_arcDir, sizeof(g_arcDir), ARC_ROOT "/%s", g_arcName);
+    mkdir(g_arcDir, 0777);
+    DIR* d = opendir(ARC_ROOT);
+    if (!d) return;
+    struct dirent* e;
+    char names[48][64];
+    int n = 0;
+    while ((e = readdir(d)) != NULL && n < 48)
+    {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!strncmp(e->d_name, "pc-", 3) || !strncmp(e->d_name, "3ds-", 4)) continue;
+        if (strlen(e->d_name) >= sizeof(names[0])) continue;
+        snprintf(names[n++], sizeof(names[0]), "%s", e->d_name);
+    }
+    closedir(d);
+    for (int i = 0; i < n; i++)
+    {
+        char from[160], to[160];
+        snprintf(from, sizeof(from), ARC_ROOT "/%s", names[i]);
+        snprintf(to, sizeof(to), "%s/%s", g_arcDir, names[i]);
+        struct stat st;
+        if (stat(to, &st) != 0) rename(from, to);
+    }
 }
 
 /* the archive is brought up to date beside the app (it can take a few seconds the first
@@ -4911,6 +5175,8 @@ int main(int argc, char** argv)
     applyLanguage();
     /* the Activity Log: what it holds (only read, for checking), and a game noted as started
        before the app ended unexpectedly gets its end now */
+    archiveInit();
+    loadPcs();
     playHistoryDump("app start");
     if (g_playLogOpen) playLogTick(false, 0);
     archiveStart();
@@ -4969,7 +5235,7 @@ int main(int argc, char** argv)
     u32 lastVideoFrames = (u32)-1;
     bool lastZoom = !g_zoom, lastHaveVideo = true;
     bool savedZoom = g_zoom;
-    int menuCursor = 0, menuTop = 0, linkCursor = 0, clockCursor = 0;
+    int menuCursor = 0, menuTop = 0, linkCursor = 0, clockCursor = 0, timeCursor = 0;
     u64 lastStateRead = 0, lastBatteryRead = 0, lastWakeTry = 0, lastWakeCheck = 0, wifiSince = 0;
     int wakeTries = 0;
     bool sleepApplied = false, keepAwakeApplied = false, wasLidDark = false;
@@ -5226,6 +5492,8 @@ int main(int argc, char** argv)
             g_linkMenuOpen = false;
         }
 
+        /* a new PC wants to exchange play time: asked as soon as nothing else is asked */
+        if (g_pcAskPending && !g_askActive && g_localAsk == LA_NONE) g_localAsk = LA_NEWPC;
         bool askActive = g_askActive;
         int localAsk = askActive ? LA_NONE : g_localAsk;
         if (g_menuToggle)
@@ -5234,10 +5502,11 @@ int main(int argc, char** argv)
             g_menuToggle = false;
             if (!askActive && localAsk == LA_NONE)
             {
-                if (g_linkMenuOpen || g_clockOpen)
+                if (g_linkMenuOpen || g_clockOpen || g_timeOpen)
                 {
                     g_linkMenuOpen = false;
                     g_clockOpen = false;
+                    g_timeOpen = false;
                     if (!g_gameStarted) g_menuOpen = true;
                 }
                 else
@@ -5310,7 +5579,7 @@ int main(int argc, char** argv)
         if (lidDark) setTopBacklight(false);
         else if (wasLidDark) setTopBacklight(true);
         wasLidDark = lidDark;
-        if (!lidDark && g_topOff && (g_menuOpen || g_linkMenuOpen || g_clockOpen || askActive || localAsk != LA_NONE)) setTopBacklight(true);
+        if (!lidDark && g_topOff && (g_menuOpen || g_linkMenuOpen || g_clockOpen || g_timeOpen || askActive || localAsk != LA_NONE)) setTopBacklight(true);
         setBottomBacklight(!g_videoOff && !lidDark);
 
         /* the menu: only what makes sense right now */
@@ -5368,7 +5637,18 @@ int main(int argc, char** argv)
                 LightLock_Unlock(&g_lock);
             }
         }
-        else if (localAsk != LA_NONE && (mk || confirm))
+        else if (localAsk == LA_NEWPC && (mk & (KEY_A | KEY_B | KEY_X)))
+        {
+            /* a new PC: A mine, B someone else's, X ask later (not again in this run) */
+            LightLock_Lock(&g_lock);
+            if (mk & KEY_A) setPcState(g_pcAskId, g_pcAskName, PC_MINE);
+            else if (mk & KEY_B) setPcState(g_pcAskId, g_pcAskName, PC_FOREIGN);
+            else if (g_pcLaterCount < 8) snprintf(g_pcLater[g_pcLaterCount++], 17, "%s", g_pcAskId);
+            g_pcAskPending = false;
+            LightLock_Unlock(&g_lock);
+            g_localAsk = LA_NONE;
+        }
+        else if (localAsk != LA_NONE && localAsk != LA_NEWPC && (mk || confirm))
         {
             /* things that cannot be undone need L + R + A, the rest plain A */
             bool strong = localAsk != LA_RESUME;
@@ -5378,6 +5658,15 @@ int main(int argc, char** argv)
                 g_localAsk = LA_NONE;
                 switch (localAsk)
                 {
+                case LA_PCDEL:
+                    if (yes && g_pcDelIdx >= 0 && g_pcDelIdx < g_pcCount)
+                    {
+                        LightLock_Lock(&g_lock);
+                        deletePcData(g_pcDelIdx);
+                        LightLock_Unlock(&g_lock);
+                    }
+                    g_pcDelIdx = -1;
+                    break;
                 case LA_RESUME:
                     if (yes) { g_menuOpen = false; g_haveResumeEv |= ACTIVE_BIT; }
                     else g_menuOpen = true;
@@ -5469,7 +5758,7 @@ int main(int argc, char** argv)
                     break;
                 case MI_STOP: g_localAsk = LA_STOP; break;
                 case MI_CLOCK: g_linkMenuOpen = false; g_clockOpen = true; clockCursor = 0; break;
-                case MI_PLAYLOG: g_playLog = !g_playLog; saveConfig(); break;
+                case MI_PLAYLOG: g_linkMenuOpen = false; g_timeOpen = true; timeCursor = 0; break;
                 case MI_BACKUPS:
                     LightLock_Lock(&g_lock);
                     if (bakLib >= 0) snprintf(g_bakRom, sizeof(g_bakRom), "%s", g_lib[bakLib].path);
@@ -5520,6 +5809,32 @@ int main(int argc, char** argv)
                     snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_C_NOCHANGE));
                     LightLock_Unlock(&g_lock);
                 }
+            }
+        }
+        else if (g_timeOpen && mk)
+        {
+            /* 0: Azahar play time in the Activity Log, 1: copy all to my PCs, then the PCs */
+            int tn = 2 + g_pcCount;
+            if (timeCursor >= tn) timeCursor = tn - 1;
+            if (mk & (KEY_DUP | KEY_CPAD_UP)) timeCursor = (timeCursor + tn - 1) % tn;
+            if (mk & (KEY_DDOWN | KEY_CPAD_DOWN)) timeCursor = (timeCursor + 1) % tn;
+            if (mk & KEY_B) { g_timeOpen = false; g_linkMenuOpen = true; }
+            else if (mk & KEY_A)
+            {
+                if (timeCursor == 0) { g_playLog = !g_playLog; saveConfig(); }
+                else if (timeCursor == 1) { g_copyToPc = !g_copyToPc; saveConfig(); }
+                else
+                {
+                    LightLock_Lock(&g_lock);
+                    KnownPc* p = &g_pcs[timeCursor - 2];
+                    setPcState(p->id, NULL, p->state == PC_MINE ? PC_FOREIGN : PC_MINE);
+                    LightLock_Unlock(&g_lock);
+                }
+            }
+            else if ((mk & KEY_X) && timeCursor >= 2)
+            {
+                g_pcDelIdx = timeCursor - 2;
+                g_localAsk = LA_PCDEL;
             }
         }
         else if (g_bakOpen && mk)
@@ -5702,7 +6017,7 @@ int main(int argc, char** argv)
 
         if (askActive || localAsk != LA_NONE)
         {
-            bool strongAsk = !askActive && localAsk != LA_RESUME;
+            bool strongAsk = !askActive && localAsk != LA_RESUME && localAsk != LA_NEWPC;
             char lines[ASK_LINES][52], a[48], b[48];
             int count = 0;
             if (askActive)
@@ -5758,6 +6073,30 @@ int main(int argc, char** argv)
                     snprintf(a, sizeof(a), "%s", T(S_D_RESTORE_A));
                     snprintf(b, sizeof(b), "%s", T(S_D_BACK));
                     break;
+                case LA_NEWPC:
+                {
+                    char nm[60];
+                    LightLock_Lock(&g_lock);
+                    utf8ToCp437(nm, sizeof(nm), g_pcAskName);
+                    LightLock_Unlock(&g_lock);
+                    snprintf(lines[count++], 52, T(S_D_NEWPC_T), nm);
+                    snprintf(lines[count++], 52, "%.49s", T(S_D_NEWPC_1));
+                    snprintf(a, sizeof(a), "%s", T(S_D_NEWPC_A));
+                    snprintf(b, sizeof(b), "%s", T(S_D_NEWPC_B));
+                    break;
+                }
+                case LA_PCDEL:
+                {
+                    char nm[60];
+                    LightLock_Lock(&g_lock);
+                    utf8ToCp437(nm, sizeof(nm), g_pcDelIdx >= 0 && g_pcDelIdx < g_pcCount ? g_pcs[g_pcDelIdx].name : "");
+                    LightLock_Unlock(&g_lock);
+                    snprintf(lines[count++], 52, "%s", T(S_D_PCDEL_T));
+                    snprintf(lines[count++], 52, T(S_D_PCDEL_1), nm);
+                    snprintf(a, sizeof(a), "%s", T(S_D_PCDEL_A));
+                    snprintf(b, sizeof(b), "%s", T(S_D_BACK));
+                    break;
+                }
                 default:
                     snprintf(lines[count++], 52, "%s", T(S_D_QUIT_T));
                     if (g_saveWriting) snprintf(lines[count++], 52, "\x1b[31m%.44s\x1b[0m", T(S_D_SAVING));
@@ -5775,9 +6114,10 @@ int main(int argc, char** argv)
                 else if (r == count + 1) setLine(row, "\x1b[47;30m A \x1b[0m %.44s", a);
                 else if (r == count + 2 && strongAsk) setLine(row, "\x1b[47;30m   B   \x1b[0m %.40s", b);
                 else if (r == count + 2) setLine(row, "\x1b[47;30m B \x1b[0m %.44s", b);
+                else if (r == count + 3 && localAsk == LA_NEWPC) setLine(row, "\x1b[47;30m X \x1b[0m %.44s", T(S_D_NEWPC_X));
                 else setLine(row, "");
             }
-            setLine(26, "\x1b[90m%s", strongAsk ? T(S_CONFIRM_HINT) : T(S_ASK_HINT));
+            setLine(26, "\x1b[90m%s", strongAsk ? T(S_CONFIRM_HINT) : localAsk == LA_NEWPC ? T(S_X_HINT) : T(S_ASK_HINT));
         }
         else if (g_linkMenuOpen)
         {
@@ -5805,7 +6145,7 @@ int main(int argc, char** argv)
                 case MI_LANG: snprintf(label, sizeof(label), "%s: %s", T(S_M_LANG), T(S_LANGNAME)); break;
                 case MI_STOP: snprintf(label, sizeof(label), "%s", T(S_M_STOP)); break;
                 case MI_CLOCK: snprintf(label, sizeof(label), "%s", T(S_M_CLOCK)); break;
-                case MI_PLAYLOG: snprintf(label, sizeof(label), "%s: %s", T(S_M_PLAYLOG), g_playLog ? T(S_ON) : T(S_OFF)); break;
+                case MI_PLAYLOG: snprintf(label, sizeof(label), "%s", T(S_M_PLAYTIME)); break;
                 case MI_BACKUPS:
                 {
                     char nm[300];
@@ -5863,6 +6203,34 @@ int main(int argc, char** argv)
             while (row < 25) setLine(row++, "");
             setLine(25, g_penaltyStep ? "\x1b[33m%.49s" : "", T(S_C_PENHINT));
             setLine(26, "\x1b[90m%s", T(cl[clockCursor] == CL_SHIFT ? S_C_SHIFTHINT : S_C_HINT));
+        }
+        else if (g_timeOpen)
+        {
+            setLine(10, "\x1b[36m%s\x1b[0m", T(S_M_PLAYTIME));
+            int tn = 2 + g_pcCount;
+            if (timeCursor >= tn) timeCursor = tn - 1;
+            int row = 11;
+            for (int r = 0; r < tn && row < 25; r++)
+            {
+                char label[80];
+                if (r == 0) snprintf(label, sizeof(label), "%s: %s", T(S_M_PLAYLOG), g_playLog ? T(S_ON) : T(S_OFF));
+                else if (r == 1) snprintf(label, sizeof(label), "%s: %s", T(S_T_COPYPC), g_copyToPc ? T(S_ON) : T(S_OFF));
+                else
+                {
+                    char nm[60];
+                    LightLock_Lock(&g_lock);
+                    utf8ToCp437(nm, sizeof(nm), g_pcs[r - 2].name);
+                    bool mine = g_pcs[r - 2].state == PC_MINE;
+                    LightLock_Unlock(&g_lock);
+                    snprintf(label, sizeof(label), "%.26s: %s", nm, T(mine ? S_T_MINE : S_T_FOREIGN));
+                }
+                if (r == 2) { setLine(row++, ""); setLine(row++, "\x1b[36m%s", T(S_T_PCS)); }
+                if (r == timeCursor) setLine(row++, "\x1b[47;30m> %-46.46s", label);
+                else setLine(row++, "  %-46.46s", label);
+            }
+            if (g_pcCount == 0) { setLine(row++, ""); setLine(row++, "\x1b[90m%.49s", T(S_T_NOPCS)); }
+            while (row < 26) setLine(row++, "");
+            setLine(26, "\x1b[90m%s", T(S_T_HINT));
         }
         else if (g_bakOpen)
         {
