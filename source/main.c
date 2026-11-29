@@ -547,7 +547,13 @@ static volatile bool g_timeOpen = false;   /* link menu > Play time */
 static int g_pcDelIdx = -1;               /* the PC whose play time is to be deleted */
 /* play time in the Activity Log (setting, off by default): a game played on the PC is
    noted as played on this 3DS (see playLogTick) */
-static bool g_playLog = false;
+/* a game played over the link (Azahar: 3DS games, melonDS: DS games) is noted in this 3DS's
+   Activity Log: played with the 3DS is the 3DS's play time, the PC then notes nothing. Always
+   on; a kind of game whose note did not check out (bit 1 3DS, 2 DS) is left to the PC. */
+static bool g_playLog = true;
+static volatile u8 g_playLogFailed = 0;
+static volatile u64 g_playingTid[2] = { 0, 0 };   /* LINK_CMD_PLAYING of each emulator */
+static u8 playKind(u64 tid) { return (tid >> 32) == 0x00048004ull ? 2 : 1; }
 /* play time exchange with the PCs (docs/pc-activity.md): which PCs are "mine" (their play
    time comes along, and with g_copyToPc everything goes to them) or someone else's (nothing
    is exchanged). Kept in sdmc:/3ds/3DS-Link/pcs.txt (outside "activity": not copied). */
@@ -1494,6 +1500,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             if (client != LINK_CLIENT_AZAHAR) client = LINK_CLIENT_MELONDS;
             *ci = CI(client);
             g_connected[*ci] = true;
+            g_playingTid[*ci] = 0;   /* told anew by this connection */
             /* it becomes the active one if that one is not connected (or it is it anyway),
                or if a game picked for it waits */
             if (client == g_client || !g_connected[CI(g_client)] || (g_haveEvent & (1u << *ci)))
@@ -2594,6 +2601,18 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
            for a new file is very slow on big, full SD cards: ~17 s for 512 KB) */
         if (hadOld && rename(bak, from) != 0) remove(bak);
         return sendResponse(fd, h, LINK_OK, NULL, 0);
+    }
+
+    case LINK_CMD_PLAYING:
+    {
+        /* the game the emulator runs now: noted here; the answer says whether this 3DS notes
+           it in its Activity Log (then the PC does not count it) */
+        if (h->len < 8 || *ci < 0) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+        u64 tid;
+        memcpy(&tid, payload, 8);
+        g_playingTid[*ci] = tid;
+        u32 logs = (tid != 0 && g_playLog && !(g_playLogFailed & playKind(tid))) ? 1 : 0;
+        return sendResponse(fd, h, LINK_OK, &logs, 4);
     }
 
     case LINK_CMD_ACTIVITY:
@@ -4120,7 +4139,7 @@ static void loadConfig(void)
         else if (sscanf(line, "penaltystep=%d", &v) == 1) g_penaltyStep = v;
         else if (sscanf(line, "penaltydays=%d", &v) == 1) g_penaltyDays = v >= 1 && v <= 30 ? v : 3;
         else if (sscanf(line, "clockshift=%d", &v) == 1) g_clockShiftH = v >= -12 && v <= 14 ? v : 0;
-        else if (sscanf(line, "playlog=%d", &v) == 1) g_playLog = v != 0;
+        else if (sscanf(line, "playlog=%d", &v) == 1) { /* always on now */ }
         else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
@@ -4498,6 +4517,7 @@ static void playLogTick(bool on, u64 gameTid)
 {
     u64 want = on ? gameTid : 0;
     if (want == g_playLogOpen) return;
+    u64 was = g_playLogOpen;
     u64 self = ownProgramId();
     bool ok = true;
     if (g_playLogOpen)
@@ -4519,7 +4539,7 @@ static void playLogTick(bool on, u64 gameTid)
             if (self) playNotify(PLAY_JUMP_TO, self, osGetTime() - 3155673600000ULL);
         }
     }
-    if (!ok) g_playLog = false;
+    if (!ok) g_playLogFailed |= playKind(want ? want : was);
     LightLock_Lock(&g_lock);
     snprintf(g_statusText, sizeof(g_statusText), "%s", T(ok ? S_PL_OK : S_PL_FAIL));
     LightLock_Unlock(&g_lock);
@@ -5454,9 +5474,15 @@ int main(int argc, char** argv)
                 lastCheck = tnow;
                 u64 tid = 0;
                 LightLock_Lock(&g_lock);
-                if (g_playLog && g_client == LINK_CLIENT_AZAHAR && g_connected[1] && g_gameStarted && !g_launchPending)
-                    for (int i = 0; i < g_libCount; i++)
-                        if (g_lib[i].tid && strcmp(g_lib[i].name, g_currentGame) == 0) { tid = g_lib[i].tid; break; }
+                if (g_playLog && g_connected[CI(g_client)] && g_gameStarted && !g_launchPending)
+                {
+                    /* the game the emulator says it runs; older Azahar-Links: by its name */
+                    tid = g_playingTid[CI(g_client)];
+                    if (!tid && g_client == LINK_CLIENT_AZAHAR)
+                        for (int i = 0; i < g_libCount; i++)
+                            if (g_lib[i].tid && strcmp(g_lib[i].name, g_currentGame) == 0) { tid = g_lib[i].tid; break; }
+                    if (tid && (g_playLogFailed & playKind(tid))) tid = 0;
+                }
                 LightLock_Unlock(&g_lock);
                 playLogTick(tid != 0, tid);
             }
@@ -5829,27 +5855,26 @@ int main(int argc, char** argv)
         }
         else if (g_timeOpen && mk)
         {
-            /* 0: Azahar play time in the Activity Log, 1: copy all to my PCs, then the PCs */
-            int tn = 2 + g_pcCount;
+            /* 0: copy all to my PCs, then the PCs */
+            int tn = 1 + g_pcCount;
             if (timeCursor >= tn) timeCursor = tn - 1;
             if (mk & (KEY_DUP | KEY_CPAD_UP)) timeCursor = (timeCursor + tn - 1) % tn;
             if (mk & (KEY_DDOWN | KEY_CPAD_DOWN)) timeCursor = (timeCursor + 1) % tn;
             if (mk & KEY_B) { g_timeOpen = false; g_linkMenuOpen = true; }
             else if (mk & KEY_A)
             {
-                if (timeCursor == 0) { g_playLog = !g_playLog; saveConfig(); }
-                else if (timeCursor == 1) { g_copyToPc = !g_copyToPc; saveConfig(); }
+                if (timeCursor == 0) { g_copyToPc = !g_copyToPc; saveConfig(); }
                 else
                 {
                     LightLock_Lock(&g_lock);
-                    KnownPc* p = &g_pcs[timeCursor - 2];
+                    KnownPc* p = &g_pcs[timeCursor - 1];
                     setPcState(p->id, NULL, p->state == PC_MINE ? PC_FOREIGN : PC_MINE);
                     LightLock_Unlock(&g_lock);
                 }
             }
-            else if ((mk & KEY_X) && timeCursor >= 2)
+            else if ((mk & KEY_X) && timeCursor >= 1)
             {
-                g_pcDelIdx = timeCursor - 2;
+                g_pcDelIdx = timeCursor - 1;
                 g_localAsk = LA_PCDEL;
             }
         }
@@ -6223,24 +6248,23 @@ int main(int argc, char** argv)
         else if (g_timeOpen)
         {
             setLine(10, "\x1b[36m%s\x1b[0m", T(S_M_PLAYTIME));
-            int tn = 2 + g_pcCount;
+            int tn = 1 + g_pcCount;
             if (timeCursor >= tn) timeCursor = tn - 1;
             int row = 11;
             for (int r = 0; r < tn && row < 25; r++)
             {
                 char label[80];
-                if (r == 0) snprintf(label, sizeof(label), "%s: %s", T(S_M_PLAYLOG), g_playLog ? T(S_ON) : T(S_OFF));
-                else if (r == 1) snprintf(label, sizeof(label), "%s: %s", T(S_T_COPYPC), g_copyToPc ? T(S_ON) : T(S_OFF));
+                if (r == 0) snprintf(label, sizeof(label), "%s: %s", T(S_T_COPYPC), g_copyToPc ? T(S_ON) : T(S_OFF));
                 else
                 {
                     char nm[60];
                     LightLock_Lock(&g_lock);
-                    utf8ToCp437(nm, sizeof(nm), g_pcs[r - 2].name);
-                    bool mine = g_pcs[r - 2].state == PC_MINE;
+                    utf8ToCp437(nm, sizeof(nm), g_pcs[r - 1].name);
+                    bool mine = g_pcs[r - 1].state == PC_MINE;
                     LightLock_Unlock(&g_lock);
                     snprintf(label, sizeof(label), "%.26s: %s", nm, T(mine ? S_T_MINE : S_T_FOREIGN));
                 }
-                if (r == 2) { setLine(row++, ""); setLine(row++, "\x1b[36m%s", T(S_T_PCS)); }
+                if (r == 1) { setLine(row++, ""); setLine(row++, "\x1b[36m%s", T(S_T_PCS)); }
                 if (r == timeCursor) setLine(row++, "\x1b[47;30m> %-46.46s", label);
                 else setLine(row++, "  %-46.46s", label);
             }
