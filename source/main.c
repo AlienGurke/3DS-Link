@@ -2661,6 +2661,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         /* everything goes to this PC: first the newest of this console (what was played since
            the app started) - not while a game runs, and at most every 2 minutes */
         if (state == LINK_ACT_MINE && g_copyToPc && !g_gameStarted && !g_arcBusy &&
+            g_playingTid[0] == 0 && g_playingTid[1] == 0 &&
             osGetTime() - g_arcLast > 120000)
             g_arcWanted = true;
         u32 flags = (g_copyToPc ? LINK_ACT_COPYALL : 0) | ((g_arcBusy || g_arcWanted) ? LINK_ACT_BUSY : 0);
