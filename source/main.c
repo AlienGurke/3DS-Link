@@ -560,6 +560,8 @@ static int g_pcCount = 0;
 static bool g_copyToPc = false;               /* "Copy all data to my PCs" (off by default) */
 static char g_arcName[24] = "";               /* this console's folder: "3ds-<id>" */
 static volatile bool g_arcBusy;               /* the archive is being brought up to date */
+static volatile bool g_arcWanted = false;     /* a PC wants the newest: archive again */
+static volatile u64 g_arcLast = 0;            /* when the archive was last brought up to date */
 /* a new PC waits for the question (A mine, B someone else's, X later) */
 static volatile bool g_pcAskPending = false;
 static char g_pcAskId[17], g_pcAskName[40];
@@ -2637,7 +2639,12 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 g_pcAskPending = true;
             }
         }
-        u32 flags = (g_copyToPc ? LINK_ACT_COPYALL : 0) | (g_arcBusy ? LINK_ACT_BUSY : 0);
+        /* everything goes to this PC: first the newest of this console (what was played since
+           the app started) - not while a game runs, and at most every 2 minutes */
+        if (state == LINK_ACT_MINE && g_copyToPc && !g_gameStarted && !g_arcBusy &&
+            osGetTime() - g_arcLast > 120000)
+            g_arcWanted = true;
+        u32 flags = (g_copyToPc ? LINK_ACT_COPYALL : 0) | ((g_arcBusy || g_arcWanted) ? LINK_ACT_BUSY : 0);
         u8* o = g_outbuf;
         memcpy(o, &state, 4);
         memcpy(o + 4, &flags, 4);
@@ -5076,6 +5083,7 @@ static void archiveThread(void* arg)
     archiveSteps();
     playCheckLog("archive: %d new entries, now %lld, %lu ms; system data and steps %lu ms\n", added,
                  (long long)g_arcCount, (unsigned long)(t1 - t0), (unsigned long)(osGetTime() - t1));
+    g_arcLast = osGetTime();
     LightLock_Lock(&g_lock);
     if (added > 0) snprintf(g_statusText, sizeof(g_statusText), T(S_ARC_OK), added);
     else if (added < 0) snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_FAIL));
@@ -5086,6 +5094,7 @@ static void archiveThread(void* arg)
 
 static void archiveStart(void)
 {
+    g_arcBusy = true;   /* already now: a PC asking in between waits */
     snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_BUSY));
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -5492,6 +5501,13 @@ int main(int argc, char** argv)
             g_linkMenuOpen = false;
         }
 
+        /* a PC wants this console's newest play time: the archive once more (not while a game
+           runs - the PC asks again later) */
+        if (g_arcWanted && !g_arcBusy)
+        {
+            g_arcWanted = false;
+            if (!g_gameStarted) { archiveWait(); archiveStart(); }
+        }
         /* a new PC wants to exchange play time: asked as soon as nothing else is asked */
         if (g_pcAskPending && !g_askActive && g_localAsk == LA_NONE) g_localAsk = LA_NEWPC;
         bool askActive = g_askActive;
