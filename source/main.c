@@ -123,6 +123,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
+    S_M_TOPVIDEO,
     S_COUNT
 };
 
@@ -171,6 +172,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "No, someone else's PC (only play)", "Ask later",
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
+        "Picture on top",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -217,6 +219,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Nein, fremder PC (nur spielen)", "Später fragen",
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
+        "Bild oben",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -248,6 +251,7 @@ static const char* const g_strKeys[S_COUNT] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
+    "menu_top_picture",
 };
 /* the files carry a fingerprint of the built-in texts: when an app update
    changes a text, they are written anew (so the change shows up) */
@@ -705,6 +709,13 @@ static volatile int g_vidW = 256, g_vidH = 192;
    PC made them, not whenever the WiFi happened to bring them (that looked like micro lags) */
 #define ROT_SLOTS 4
 static u16 g_rotImage[ROT_SLOTS][LINK_H264_WIDTH * LINK_H264_HEIGHT];
+/* the top screen (LINK_FRAME_TOP), turned like its framebuffer; g_topHas: that picture had it */
+static u16 g_topImage[ROT_SLOTS][LINK_H264_WIDTH * 400];
+static volatile bool g_topHas[ROT_SLOTS];
+static bool g_topVideo = false;            /* setting: "Picture on top" */
+static volatile bool g_topWant = false;    /* asked for now (LINK_INPUT_TOP) */
+static bool g_topActive = false;           /* the top screen shows the game (not the text) */
+static volatile bool g_h264Tall = false;   /* the frame being received has the top screen */
 static volatile int g_rotIdx = 0;          /* the slot on the screen */
 static volatile u32 g_rotWritten = 0;      /* pictures decoded; picture n is in slot n % ROT_SLOTS */
 static volatile u64 g_rotDue[ROT_SLOTS];   /* when to show it (osGetTime) */
@@ -753,7 +764,7 @@ static bool mvdSetup(void)
     APT_CheckNew3DS(&isNew);
     if (!isNew) return false;
     if (!g_mvdIn) g_mvdIn = (u8*)linearMemAlign(0x40000, 0x40);
-    if (!g_mvdOut) g_mvdOut = (u8*)linearMemAlign(LINK_H264_WIDTH * LINK_H264_HEIGHT * 2, 0x40);
+    if (!g_mvdOut) g_mvdOut = (u8*)linearMemAlign(LINK_H264_WIDTH * LINK_H264_TALL * 2, 0x40);
     if (!g_mvdIn || !g_mvdOut) return false;
     if (R_FAILED(mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565,
                             MVD_DEFAULT_WORKBUF_SIZE, NULL)))
@@ -763,6 +774,25 @@ static bool mvdSetup(void)
     /* the colour conversion stays libctru's default: BT.601 TV range, 1.164 (Y - 16) +
        1.596 (V - 128) ... - the PC encodes for exactly that (measured, see VIDEOPROBE) */
     g_mvdReady = true;
+    return true;
+}
+
+/* the picture size changes (top screen on/off, LINK_FRAME_TOP): the decoder anew for it */
+static bool g_mvdTall = false;
+static bool mvdResize(bool tall)
+{
+    if (!g_mvdReady || tall == g_mvdTall) return g_mvdReady;
+    mvdstdExit();
+    if (R_FAILED(mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565,
+                            MVD_DEFAULT_WORKBUF_SIZE, NULL)))
+    {
+        g_mvdReady = false;
+        return false;
+    }
+    int h = tall ? LINK_H264_TALL : LINK_H264_HEIGHT;
+    mvdstdGenerateDefaultConfig(&g_mvdConfig, LINK_H264_WIDTH, h, LINK_H264_WIDTH, h, NULL,
+                                (u32*)g_mvdOut, (u32*)g_mvdOut);
+    g_mvdTall = tall;
     return true;
 }
 
@@ -2420,7 +2450,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
     {
         linkGfInit();
         /* then (newer apps) whether the input packets got the WiFi priority (0 = yes) */
-        u32 caps[2] = { (mvdSetup() ? (LINK_VIDCAP_H264 | LINK_VIDCAP_H264_RS) : 0) |
+        u32 caps[2] = { (mvdSetup() ? (LINK_VIDCAP_H264 | LINK_VIDCAP_H264_RS | LINK_VIDCAP_TOP) : 0) |
                             LINK_VIDCAP_TILE_RS | LINK_VIDCAP_TILE_TS | LINK_VIDCAP_ECHO | LINK_VIDCAP_TILE_LZ4 | LINK_VIDCAP_TILE_LZ4X,
                         (u32)g_tosResult };
         return sendResponse(fd, h, LINK_OK, caps, sizeof(caps));
@@ -3103,6 +3133,12 @@ static u64 rotDue(u32 ts, u64 now)
 
 static bool h264Decode(u32 size)
 {
+    if (g_h264Tall != g_mvdTall)
+    {
+        /* another size: only from a key frame on (the PC starts with one) */
+        if (!g_h264Key || !mvdResize(g_h264Tall)) { g_h264Errors++; return false; }
+    }
+    const bool tall = g_mvdTall;
     const u8* p = g_h264Buf;
     const u8* end = g_h264Buf + size;
     /* the NAL units, each after a start code 00 00 01 (or 00 00 00 01) */
@@ -3128,11 +3164,17 @@ static bool h264Decode(u32 size)
                     {
                         g_mvdConfig.physaddr_outdata0 = osConvertVirtToPhys(g_mvdOut);
                         if (mvdstdRenderVideoFrame(&g_mvdConfig, true) != MVD_STATUS_OK) { g_h264Errors++; return false; }
-                        GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * LINK_H264_HEIGHT * 2);
+                        GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * (tall ? LINK_H264_TALL : LINK_H264_HEIGHT) * 2);
                         u32 no = g_rotWritten + 1;
                         int slot = (int)(no % ROT_SLOTS);
                         u64 now = osGetTime();
-                        memcpy(g_rotImage[slot], g_mvdOut, sizeof(g_rotImage[0]));
+                        if (tall)
+                        {
+                            memcpy(g_topImage[slot], g_mvdOut, sizeof(g_topImage[0]));
+                            memcpy(g_rotImage[slot], g_mvdOut + sizeof(g_topImage[0]), sizeof(g_rotImage[0]));
+                        }
+                        else memcpy(g_rotImage[slot], g_mvdOut, sizeof(g_rotImage[0]));
+                        g_topHas[slot] = tall;
                         g_rotMade[slot] = now;
                         static u32 lastTs = 0;   /* the same picture again: at once */
                         g_rotDue[slot] = g_h264Ts && g_h264Ts == lastTs ? now : rotDue(g_h264Ts, now);
@@ -3285,9 +3327,10 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264Size = 0;
         g_h264SeqKnown = false;
         g_h264Key = (fp->flags & LINK_FRAME_KEY) != 0;
+        g_h264Tall = (fp->flags & LINK_FRAME_TOP) != 0;
     }
     if (!g_h264Open) return;   /* this frame is done already */
-    u32 idx = (fp->flags & 0x7FFF) >> LINK_FRAME_INDEX_SHIFT;
+    u32 idx = (fp->flags & 0x3FFF) >> LINK_FRAME_INDEX_SHIFT;
     u32 len = fp->entryCount;
     if (fp->baseSeq & LINK_H264_PARITY)
     {
@@ -3874,7 +3917,8 @@ static void inputThread(void* arg)
             p.cstickY = cstick.dy;
             p.dsTouchX = dsX;
             p.dsTouchY = dsY;
-            p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0);
+            p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0) |
+                      (g_topWant ? LINK_INPUT_TOP : 0);
             p.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
                        (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0);
             LightLock_Lock(&g_ackLock);
@@ -4037,6 +4081,7 @@ static char g_conCache[CON_ROWS][160];
 static void setLine(int row, const char* fmt, ...)
 {
     if (row < 1 || row >= CON_ROWS) return;
+    if (g_topActive) return;   /* the game is on the top screen (the text comes back after) */
     char buf[160];
     va_list ap;
     va_start(ap, fmt);
@@ -4142,6 +4187,7 @@ static void loadConfig(void)
         else if (sscanf(line, "clockshift=%d", &v) == 1) g_clockShiftH = v >= -12 && v <= 14 ? v : 0;
         else if (sscanf(line, "playlog=%d", &v) == 1) { /* always on now */ }
         else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
+        else if (sscanf(line, "topvideo=%d", &v) == 1) g_topVideo = v != 0;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
         else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR : LINK_CLIENT_MELONDS;
@@ -4176,6 +4222,7 @@ static void saveConfig(void)
     fprintf(f, "clockshift=%d\n", g_clockShiftH);
     fprintf(f, "playlog=%d\n", g_playLog ? 1 : 0);
     fprintf(f, "copytopc=%d\n", g_copyToPc ? 1 : 0);
+    fprintf(f, "topvideo=%d\n", g_topVideo ? 1 : 0);
     fprintf(f, "playlogopen=%llx\n", (unsigned long long)g_playLogOpen);
     fprintf(f, "lang=%d\n", g_lang);
     fprintf(f, "client=%d\n", (int)g_client);
@@ -5466,6 +5513,43 @@ int main(int argc, char** argv)
             redrawBoth--;
         }
 
+        /* the game on the top screen too (setting; 3DS games over H.264): asked for while no
+           text covers it - a menu, a question or the game list bring the text back */
+        {
+            static int topRedraw = 0;
+            bool covered = g_askActive || g_localAsk != LA_NONE || g_menuOpen || g_linkMenuOpen ||
+                           g_bakOpen || g_clockOpen || g_timeOpen || g_pcAskPending;
+            g_topWant = g_topVideo && g_mvdReady && g_client == LINK_CLIENT_AZAHAR && g_tcpConnected &&
+                        g_gameStarted && !covered;
+            /* on once a picture with the top screen is there; stays on in between */
+            bool active = g_topWant && haveVideo && g_rotMode && (g_topActive || g_topHas[g_rotIdx]);
+            if (active != g_topActive)
+            {
+                if (active)
+                {
+                    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
+                    gfxSetDoubleBuffering(GFX_TOP, true);
+                    gfxSet3D(false);
+                }
+                else
+                {
+                    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+                    gfxSetDoubleBuffering(GFX_TOP, false);
+                    consoleInit(GFX_TOP, &top);
+                    memset(g_conCache, 0, sizeof(g_conCache));   /* all text again */
+                }
+                g_topActive = active;
+                topRedraw = 2;
+            }
+            if (g_topActive && newPicture) topRedraw = 2;   /* both buffers */
+            if (g_topActive && topRedraw > 0)
+            {
+                u16* fb = (u16*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+                if (g_topHas[g_rotIdx]) memcpy(fb, g_topImage[g_rotIdx], sizeof(g_topImage[0]));
+                topRedraw--;
+            }
+        }
+
         /* the Activity Log (setting): the 3DS game that runs in Azahar counts as played here */
         {
             static u64 lastCheck = 0;
@@ -5626,7 +5710,7 @@ int main(int argc, char** argv)
         setBottomBacklight(!g_videoOff && !lidDark);
 
         /* the menu: only what makes sense right now */
-        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_BOTTOM, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
+        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[16], itemCount = 0;
         bool playing = g_gameStarted && !g_launchPending;
         if (g_gameStarted) items[itemCount++] = MI_BACK;
@@ -5653,6 +5737,8 @@ int main(int argc, char** argv)
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         if (!native) items[itemCount++] = MI_DISPLAY;
         items[itemCount++] = MI_BOTTOM;
+        /* the top screen too: 3DS games (Azahar) with H.264 (New 3DS) for now */
+        if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_TOPVIDEO;
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
@@ -5775,6 +5861,10 @@ int main(int argc, char** argv)
                     break;
                 case MI_PACE:
                     g_fastPic = !g_fastPic;
+                    saveConfig();
+                    break;
+                case MI_TOPVIDEO:
+                    g_topVideo = !g_topVideo;
                     saveConfig();
                     break;
                 case MI_BOTTOM:
@@ -6180,6 +6270,7 @@ int main(int argc, char** argv)
                     break;
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF) : T(S_ON)); break;
+                case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : T(S_OFF)); break;
                 case MI_TOPOFF: snprintf(label, sizeof(label), "%s", T(S_M_TOPOFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
                 case MI_GLITCH: snprintf(label, sizeof(label), "%s: %s", T(S_M_GLITCH), g_allowGlitch ? T(S_GLITCH_ALLOW) : T(S_GLITCH_NEVER)); break;
