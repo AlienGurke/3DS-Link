@@ -785,6 +785,10 @@ static bool mvdSetup(void)
 /* the picture size changes (top screen on/off, 3D, bottom off - LINK_FRAME_TOP and the
    like): the decoder anew for it */
 static int g_mvdHeight = LINK_H264_HEIGHT;
+/* after the decoder started anew its first picture is not shown: the hardware leaves the
+   output as it was (the old picture in the old layout - with 3D the bottom screen appeared
+   in the right eye for a moment). The PC sends a second key frame right after the first. */
+static bool g_mvdSkipOut = false;
 static bool mvdResize(int h)
 {
     if (!g_mvdReady || h == g_mvdHeight) return g_mvdReady;
@@ -798,6 +802,7 @@ static bool mvdResize(int h)
     mvdstdGenerateDefaultConfig(&g_mvdConfig, LINK_H264_WIDTH, h, LINK_H264_WIDTH, h, NULL,
                                 (u32*)g_mvdOut, (u32*)g_mvdOut);
     g_mvdHeight = h;
+    g_mvdSkipOut = true;
     return true;
 }
 
@@ -3174,6 +3179,7 @@ static bool h264Decode(u32 size)
                         g_mvdConfig.physaddr_outdata0 = osConvertVirtToPhys(g_mvdOut);
                         if (mvdstdRenderVideoFrame(&g_mvdConfig, true) != MVD_STATUS_OK) { g_h264Errors++; return false; }
                         GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * height * 2);
+                        if (g_mvdSkipOut) { g_mvdSkipOut = false; goto nextNal; }
                         u32 no = g_rotWritten + 1;
                         int slot = (int)(no % ROT_SLOTS);
                         u64 now = osGetTime();
@@ -3205,6 +3211,7 @@ static bool h264Decode(u32 size)
                     }
                 }
             }
+        nextNal:
             if (q >= end) break;
             nal = q + 3;
             q += 2;
