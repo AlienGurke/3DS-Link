@@ -523,6 +523,10 @@ static volatile bool g_sessionEnded = false;     /* melonDS runs no game any mor
 typedef struct { bool started, pending; char game[128]; } SavedGame;
 static SavedGame g_saved[2];
 static volatile bool g_videoOff = false;         /* bottom screen picture off (setting) */
+static bool g_topVideo;
+static bool g_mvdReady;
+/* the PC sends a picture: for the bottom screen, or for the top one (bottom off) */
+static bool videoWanted(void) { return !g_videoOff || (g_topVideo && g_mvdReady); }
 static volatile u8 g_haveStopEv = 0, g_haveResumeEv = 0, g_haveVideoEv = 0;
 static volatile bool g_saveWriting = false;      /* a save is between WRITE and REPLACE */
 static volatile u64 g_saveWriteTime = 0;
@@ -711,11 +715,12 @@ static volatile int g_vidW = 256, g_vidH = 192;
 static u16 g_rotImage[ROT_SLOTS][LINK_H264_WIDTH * LINK_H264_HEIGHT];
 /* the top screen (LINK_FRAME_TOP), turned like its framebuffer; g_topHas: that picture had it */
 static u16 g_topImage[ROT_SLOTS][LINK_H264_WIDTH * 400];
-static volatile bool g_topHas[ROT_SLOTS];
+static u16 g_topRight[ROT_SLOTS][LINK_H264_WIDTH * 400];   /* the right eye (3D) */
+static volatile bool g_topHas[ROT_SLOTS], g_topStereo[ROT_SLOTS];
 static bool g_topVideo = false;            /* setting: "Picture on top" */
 static volatile bool g_topWant = false;    /* asked for now (LINK_INPUT_TOP) */
 static bool g_topActive = false;           /* the top screen shows the game (not the text) */
-static volatile bool g_h264Tall = false;   /* the frame being received has the top screen */
+static volatile u16 g_h264Layout = 0;     /* LINK_FRAME_TOP / STEREO / NOBOTTOM of the frame */
 static volatile int g_rotIdx = 0;          /* the slot on the screen */
 static volatile u32 g_rotWritten = 0;      /* pictures decoded; picture n is in slot n % ROT_SLOTS */
 static volatile u64 g_rotDue[ROT_SLOTS];   /* when to show it (osGetTime) */
@@ -764,7 +769,7 @@ static bool mvdSetup(void)
     APT_CheckNew3DS(&isNew);
     if (!isNew) return false;
     if (!g_mvdIn) g_mvdIn = (u8*)linearMemAlign(0x40000, 0x40);
-    if (!g_mvdOut) g_mvdOut = (u8*)linearMemAlign(LINK_H264_WIDTH * LINK_H264_TALL * 2, 0x40);
+    if (!g_mvdOut) g_mvdOut = (u8*)linearMemAlign(LINK_H264_WIDTH * LINK_H264_MAX_TALL * 2, 0x40);
     if (!g_mvdIn || !g_mvdOut) return false;
     if (R_FAILED(mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565,
                             MVD_DEFAULT_WORKBUF_SIZE, NULL)))
@@ -777,11 +782,12 @@ static bool mvdSetup(void)
     return true;
 }
 
-/* the picture size changes (top screen on/off, LINK_FRAME_TOP): the decoder anew for it */
-static bool g_mvdTall = false;
-static bool mvdResize(bool tall)
+/* the picture size changes (top screen on/off, 3D, bottom off - LINK_FRAME_TOP and the
+   like): the decoder anew for it */
+static int g_mvdHeight = LINK_H264_HEIGHT;
+static bool mvdResize(int h)
 {
-    if (!g_mvdReady || tall == g_mvdTall) return g_mvdReady;
+    if (!g_mvdReady || h == g_mvdHeight) return g_mvdReady;
     mvdstdExit();
     if (R_FAILED(mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565,
                             MVD_DEFAULT_WORKBUF_SIZE, NULL)))
@@ -789,10 +795,9 @@ static bool mvdResize(bool tall)
         g_mvdReady = false;
         return false;
     }
-    int h = tall ? LINK_H264_TALL : LINK_H264_HEIGHT;
     mvdstdGenerateDefaultConfig(&g_mvdConfig, LINK_H264_WIDTH, h, LINK_H264_WIDTH, h, NULL,
                                 (u32*)g_mvdOut, (u32*)g_mvdOut);
-    g_mvdTall = tall;
+    g_mvdHeight = h;
     return true;
 }
 
@@ -1516,7 +1521,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         r.isNew3DS = isNew ? 1 : 0;
         snprintf(r.name, sizeof(r.name), "%s", isNew ? "New 3DS" : "3DS");
         snprintf(r.lang, sizeof(r.lang), "%s", g_langCodes[g_lang]);
-        r.flags = g_videoOff ? LINK_HELLO_VIDEO_OFF : 0;
+        r.flags = videoWanted() ? 0 : LINK_HELLO_VIDEO_OFF;
         uint32_t ver = (h->len >= 4) ? *(uint32_t*)payload : 0;
         if (ver == LINK_VERSION && g_ownJump != 0)
         {
@@ -1725,7 +1730,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             else if (g_haveVideoEv & me)
             {
                 ev.type = LINK_EVENT_VIDEO;
-                ev.reserved = g_videoOff ? 0 : 1;
+                ev.reserved = videoWanted() ? 1 : 0;
                 g_haveVideoEv &= ~me;
             }
             else if (g_haveResumeEv & me) { ev.type = LINK_EVENT_RESUME; g_haveResumeEv &= ~me; }
@@ -3133,12 +3138,16 @@ static u64 rotDue(u32 ts, u64 now)
 
 static bool h264Decode(u32 size)
 {
-    if (g_h264Tall != g_mvdTall)
+    const u16 layout = g_h264Layout;
+    const bool top = (layout & LINK_FRAME_TOP) != 0;
+    const bool stereo = top && (layout & LINK_FRAME_STEREO);
+    const bool bottom = !top || !(layout & LINK_FRAME_NOBOTTOM);
+    const int height = (top ? (stereo ? 800 : 400) : 0) + (bottom ? LINK_H264_HEIGHT : 0);
+    if (height != g_mvdHeight)
     {
         /* another size: only from a key frame on (the PC starts with one) */
-        if (!g_h264Key || !mvdResize(g_h264Tall)) { g_h264Errors++; return false; }
+        if (!g_h264Key || !mvdResize(height)) { g_h264Errors++; return false; }
     }
-    const bool tall = g_mvdTall;
     const u8* p = g_h264Buf;
     const u8* end = g_h264Buf + size;
     /* the NAL units, each after a start code 00 00 01 (or 00 00 00 01) */
@@ -3164,17 +3173,26 @@ static bool h264Decode(u32 size)
                     {
                         g_mvdConfig.physaddr_outdata0 = osConvertVirtToPhys(g_mvdOut);
                         if (mvdstdRenderVideoFrame(&g_mvdConfig, true) != MVD_STATUS_OK) { g_h264Errors++; return false; }
-                        GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * (tall ? LINK_H264_TALL : LINK_H264_HEIGHT) * 2);
+                        GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * height * 2);
                         u32 no = g_rotWritten + 1;
                         int slot = (int)(no % ROT_SLOTS);
                         u64 now = osGetTime();
-                        if (tall)
+                        /* the parts one after the other: top (left eye, right eye), bottom */
+                        const u8* part = g_mvdOut;
+                        if (top)
                         {
-                            memcpy(g_topImage[slot], g_mvdOut, sizeof(g_topImage[0]));
-                            memcpy(g_rotImage[slot], g_mvdOut + sizeof(g_topImage[0]), sizeof(g_rotImage[0]));
+                            memcpy(g_topImage[slot], part, sizeof(g_topImage[0]));
+                            part += sizeof(g_topImage[0]);
+                            if (stereo)
+                            {
+                                memcpy(g_topRight[slot], part, sizeof(g_topRight[0]));
+                                part += sizeof(g_topRight[0]);
+                            }
                         }
-                        else memcpy(g_rotImage[slot], g_mvdOut, sizeof(g_rotImage[0]));
-                        g_topHas[slot] = tall;
+                        if (bottom) memcpy(g_rotImage[slot], part, sizeof(g_rotImage[0]));
+                        else memcpy(g_rotImage[slot], g_rotImage[(slot + ROT_SLOTS - 1) % ROT_SLOTS], sizeof(g_rotImage[0]));
+                        g_topHas[slot] = top;
+                        g_topStereo[slot] = stereo;
                         g_rotMade[slot] = now;
                         static u32 lastTs = 0;   /* the same picture again: at once */
                         g_rotDue[slot] = g_h264Ts && g_h264Ts == lastTs ? now : rotDue(g_h264Ts, now);
@@ -3327,10 +3345,10 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264Size = 0;
         g_h264SeqKnown = false;
         g_h264Key = (fp->flags & LINK_FRAME_KEY) != 0;
-        g_h264Tall = (fp->flags & LINK_FRAME_TOP) != 0;
+        g_h264Layout = fp->flags & (LINK_FRAME_TOP | LINK_FRAME_STEREO | LINK_FRAME_NOBOTTOM);
     }
     if (!g_h264Open) return;   /* this frame is done already */
-    u32 idx = (fp->flags & 0x3FFF) >> LINK_FRAME_INDEX_SHIFT;
+    u32 idx = (fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT;
     u32 len = fp->entryCount;
     if (fp->baseSeq & LINK_H264_PARITY)
     {
@@ -3889,7 +3907,8 @@ static void inputThread(void* arg)
             ip.id = idleId++;
             ip.flags = LINK_INPUT_IDLE;
             ip.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
-                        (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0);
+                        (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
+                       LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
             sendto(g_udpFd, &ip, sizeof(ip), 0, (struct sockaddr*)&peers[1 - act], sizeof(peers[1 - act]));
             lastIdleSend = osGetTime();
         }
@@ -3918,9 +3937,10 @@ static void inputThread(void* arg)
             p.dsTouchX = dsX;
             p.dsTouchY = dsY;
             p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0) |
-                      (g_topWant ? LINK_INPUT_TOP : 0);
+                      (g_topWant ? LINK_INPUT_TOP : 0) | (g_videoOff ? LINK_INPUT_NOBOTTOM : 0);
             p.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
-                       (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0);
+                       (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
+                       LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
             LightLock_Lock(&g_ackLock);
             if (g_ackValid)
             {
@@ -5517,6 +5537,7 @@ int main(int argc, char** argv)
            text covers it - a menu, a question or the game list bring the text back */
         {
             static int topRedraw = 0;
+            static bool topStereo = false;
             bool covered = g_askActive || g_localAsk != LA_NONE || g_menuOpen || g_linkMenuOpen ||
                            g_bakOpen || g_clockOpen || g_timeOpen || g_pcAskPending;
             g_topWant = g_topVideo && g_mvdReady && g_client == LINK_CLIENT_AZAHAR && g_tcpConnected &&
@@ -5529,12 +5550,13 @@ int main(int argc, char** argv)
                 {
                     gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
                     gfxSetDoubleBuffering(GFX_TOP, true);
-                    gfxSet3D(false);
                 }
                 else
                 {
                     gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
                     gfxSetDoubleBuffering(GFX_TOP, false);
+                    gfxSet3D(false);
+                    topStereo = false;
                     consoleInit(GFX_TOP, &top);
                     memset(g_conCache, 0, sizeof(g_conCache));   /* all text again */
                 }
@@ -5544,8 +5566,22 @@ int main(int argc, char** argv)
             if (g_topActive && newPicture) topRedraw = 2;   /* both buffers */
             if (g_topActive && topRedraw > 0)
             {
+                int slot = g_rotIdx;
+                /* 3D: the PC sends both eyes while the slider is up */
+                bool stereo = g_topHas[slot] && g_topStereo[slot];
+                if (stereo != topStereo)
+                {
+                    gfxSet3D(stereo);
+                    topStereo = stereo;
+                    topRedraw = 2;
+                }
                 u16* fb = (u16*)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-                if (g_topHas[g_rotIdx]) memcpy(fb, g_topImage[g_rotIdx], sizeof(g_topImage[0]));
+                if (g_topHas[slot]) memcpy(fb, g_topImage[slot], sizeof(g_topImage[0]));
+                if (stereo)
+                {
+                    u16* fr = (u16*)gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL);
+                    memcpy(fr, g_topRight[slot], sizeof(g_topRight[0]));
+                }
                 topRedraw--;
             }
         }
@@ -5742,7 +5778,7 @@ int main(int argc, char** argv)
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
-        if (!g_videoOff) items[itemCount++] = MI_PACE;
+        if (!g_videoOff || g_topVideo) items[itemCount++] = MI_PACE;
         if (!g_gameStarted) items[itemCount++] = MI_CLOCK;   /* restarts the 3DS: not while playing */
         items[itemCount++] = MI_PLAYLOG;
         items[itemCount++] = MI_LANG;
@@ -5865,6 +5901,7 @@ int main(int argc, char** argv)
                     break;
                 case MI_TOPVIDEO:
                     g_topVideo = !g_topVideo;
+                    g_haveVideoEv |= 3;   /* with the bottom off, the picture only goes for the top */
                     saveConfig();
                     break;
                 case MI_BOTTOM:
