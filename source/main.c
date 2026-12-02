@@ -526,7 +526,7 @@ static volatile bool g_videoOff = false;         /* bottom screen picture off (s
 static bool g_topVideo;
 static bool g_mvdReady;
 /* the PC sends a picture: for the bottom screen, or for the top one (bottom off) */
-static bool videoWanted(void) { return !g_videoOff || (g_topVideo && g_mvdReady); }
+static bool videoWanted(void) { return !g_videoOff || g_topVideo; }
 static volatile u8 g_haveStopEv = 0, g_haveResumeEv = 0, g_haveVideoEv = 0;
 static volatile bool g_saveWriting = false;      /* a save is between WRITE and REPLACE */
 static volatile u64 g_saveWriteTime = 0;
@@ -2461,7 +2461,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         linkGfInit();
         /* then (newer apps) whether the input packets got the WiFi priority (0 = yes) */
         u32 caps[2] = { (mvdSetup() ? (LINK_VIDCAP_H264 | LINK_VIDCAP_H264_RS | LINK_VIDCAP_TOP) : 0) |
-                            LINK_VIDCAP_TILE_RS | LINK_VIDCAP_TILE_TS | LINK_VIDCAP_ECHO | LINK_VIDCAP_TILE_LZ4 | LINK_VIDCAP_TILE_LZ4X,
+                            LINK_VIDCAP_TILE_RS | LINK_VIDCAP_TILE_TS | LINK_VIDCAP_ECHO | LINK_VIDCAP_TILE_LZ4 | LINK_VIDCAP_TILE_LZ4X |
+                            LINK_VIDCAP_TILE_TOP,
                         (u32)g_tosResult };
         return sendResponse(fd, h, LINK_OK, caps, sizeof(caps));
     }
@@ -2942,9 +2943,8 @@ static void noteVideoSeq(u32 seq)
     LightLock_Unlock(&g_ackLock);
 }
 
-static void decodeTile(int type, const u8* p, int tx, int ty, int W)
+static void decodeTileTo(int type, const u8* p, u16* dst, int W)
 {
-    u16* dst = &g_dsBack[ty * W + tx];
     switch (type)
     {
     case LINK_TILE_RAW:
@@ -3001,6 +3001,29 @@ static void decodeTile(int type, const u8* p, int tx, int ty, int W)
     }
 }
 
+static void decodeTile(int type, const u8* p, int tx, int ty, int W)
+{
+    decodeTileTo(type, p, &g_dsBack[ty * W + tx], W);
+}
+
+/* the top screen as tiles (see LINK_TILE_SCREEN_SHIFT): decoded straight into the turned
+   layout of its framebuffer, like the H.264 pictures - pixel (x, y) at x * 240 + 239 - y */
+static u16 g_topBack[2][LINK_H264_WIDTH * 400];   /* left eye, right eye */
+static void decodeTopTile(int type, const u8* p, int idx, int eye)
+{
+    u16 t[64];
+    decodeTileTo(type, p, t, 8);
+    const int tx = (idx % LINK_TOP_TILES_X) * 8, ty = (idx / LINK_TOP_TILES_X) * 8;
+    u16* base = g_topBack[eye] + tx * 240 + (239 - ty);
+    for (int x = 0; x < 8; x++)
+    {
+        u16* col = base + x * 240;
+        const u16* src = t + x;
+        col[0] = src[0];   col[-1] = src[8];  col[-2] = src[16]; col[-3] = src[24];
+        col[-4] = src[32]; col[-5] = src[40]; col[-6] = src[48]; col[-7] = src[56];
+    }
+}
+
 static int tilePayloadSize(int type)
 {
     switch (type)
@@ -3023,6 +3046,7 @@ void link_test_on_present(const u16* img);   /* only for the PC simulation */
 #endif
 
 static u32 g_tileTs = 0;   /* the PC's time of the tile picture being received (0 = none) */
+static u32 g_tileLayout = 0;   /* what it holds: LINK_FRAME_TOP / STEREO / NOBOTTOM (META 1) */
 static u64 rotDue(u32 ts, u64 now);
 static void presentFrame(void)
 {
@@ -3031,6 +3055,13 @@ static void presentFrame(void)
     int slot = (int)(no % ROT_SLOTS);
     u64 now = osGetTime();
     memcpy(g_rotImage[slot], g_dsBack, sizeof(g_dsBack));
+    /* the top screen (tiles): already turned like its framebuffer */
+    const u32 layout = g_tileLayout;
+    const bool top = (layout & LINK_FRAME_TOP) != 0, stereo = top && (layout & LINK_FRAME_STEREO);
+    if (top) memcpy(g_topImage[slot], g_topBack[0], sizeof(g_topImage[0]));
+    if (stereo) memcpy(g_topRight[slot], g_topBack[1], sizeof(g_topRight[0]));
+    g_topHas[slot] = top;
+    g_topStereo[slot] = stereo;
     g_rotMade[slot] = now;
     /* the same picture again (refined, refreshed): at once, and it must not count as a
        delay of the WiFi in rotDue */
@@ -3544,8 +3575,8 @@ static void videoRecvThread(void* arg)
 }
 
 /* ---- tiles: a frame's packets, kept for the Reed-Solomon repair ---- */
-static u8 g_tpBuf[LINK_TILE_MAX_PACKETS * LINK_FRAME_MAX_BYTES];
-static u8 g_tpHave[LINK_TILE_MAX_PACKETS];
+static u8 g_tpBuf[LINK_TILE_MAX_PACKETS_TOP * LINK_FRAME_MAX_BYTES];
+static u8 g_tpHave[LINK_TILE_MAX_PACKETS_TOP];
 static u8 g_tpPar[LINK_TILE_MAX_PARITY * LINK_FRAME_MAX_BYTES];
 static bool g_tpParHave[LINK_TILE_MAX_PARITY];
 static u32 g_tpFrame = 0;
@@ -3593,11 +3624,21 @@ static void tileData(const u8* buf, size_t n)
         p += 2;
         int idx = head & LINK_TILE_INDEX_MASK;
         int type = head >> LINK_TILE_TYPE_SHIFT;
+        int screen = (head >> LINK_TILE_SCREEN_SHIFT) & LINK_TILE_SCREEN_MASK;
         int size = tilePayloadSize(type);
         if (size < 0 || p + size > end) break;
         if (type == LINK_TILE_META)
         {
-            if (idx == 0) memcpy(&g_tileTs, p, 4);   /* when the PC made the picture */
+            if (idx == LINK_TILE_META_TIME) memcpy(&g_tileTs, p, 4);   /* when the PC made the picture */
+            else if (idx == LINK_TILE_META_LAYOUT) memcpy(&g_tileLayout, p, 4);
+            p += size;
+            continue;
+        }
+        if (screen != LINK_TILE_SCREEN_BOTTOM)
+        {
+            /* the top screen (its left or right eye) */
+            if (screen > LINK_TILE_SCREEN_RIGHT || idx >= LINK_TOP_TILES) break;
+            decodeTopTile(type, p, idx, screen == LINK_TILE_SCREEN_RIGHT ? 1 : 0);
             p += size;
             continue;
         }
@@ -3710,7 +3751,7 @@ static void videoThread(void* arg)
         {
             /* parity for the tiles of frame fp.frameId */
             int k = (int)((fp.baseSeq >> 8) & 0xFFFF), m = (int)((fp.baseSeq >> 4) & 0xF), j = (int)(fp.baseSeq & 0xF);
-            if (k <= 0 || k > LINK_TILE_MAX_PACKETS || m <= 0 || m > LINK_TILE_MAX_PARITY || j >= m ||
+            if (k <= 0 || k > LINK_TILE_MAX_PACKETS_TOP || m <= 0 || m > LINK_TILE_MAX_PARITY || j >= m ||
                 (size_t)n < sizeof(fp) + LINK_FRAME_MAX_BYTES)
                 continue;
             if (fp.frameId != g_tpFrame)
@@ -3732,7 +3773,7 @@ static void videoThread(void* arg)
         u32 idx = (fp.flags & 0x7FFF) >> LINK_FRAME_INDEX_SHIFT;
         if (fp.frameId != g_tpFrame && (s32)(fp.frameId - g_tpFrame) > 0) tpReset(fp.frameId);
         else if (fp.frameId != g_tpFrame && g_tpFrame == 0) tpReset(fp.frameId);
-        if (fp.frameId == g_tpFrame && idx < LINK_TILE_MAX_PACKETS && (size_t)n <= LINK_FRAME_MAX_BYTES)
+        if (fp.frameId == g_tpFrame && idx < LINK_TILE_MAX_PACKETS_TOP && (size_t)n <= LINK_FRAME_MAX_BYTES)
         {
             u8* dst = g_tpBuf + (size_t)idx * LINK_FRAME_MAX_BYTES;
             memcpy(dst, buf, (size_t)n);
@@ -5547,10 +5588,10 @@ int main(int argc, char** argv)
             static bool topStereo = false;
             bool covered = g_askActive || g_localAsk != LA_NONE || g_menuOpen || g_linkMenuOpen ||
                            g_bakOpen || g_clockOpen || g_timeOpen || g_pcAskPending;
-            g_topWant = g_topVideo && g_mvdReady && g_client == LINK_CLIENT_AZAHAR && g_tcpConnected &&
+            g_topWant = g_topVideo && g_client == LINK_CLIENT_AZAHAR && g_tcpConnected &&
                         g_gameStarted && !covered;
             /* on once a picture with the top screen is there; stays on in between */
-            bool active = g_topWant && haveVideo && g_rotMode && (g_topActive || g_topHas[g_rotIdx]);
+            bool active = g_topWant && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
             if (active != g_topActive)
             {
                 if (active)
@@ -5781,7 +5822,7 @@ int main(int argc, char** argv)
         if (!native) items[itemCount++] = MI_DISPLAY;
         items[itemCount++] = MI_BOTTOM;
         /* the top screen too: 3DS games (Azahar) with H.264 (New 3DS) for now */
-        if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_TOPVIDEO;
+        if (g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_TOPVIDEO;
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
