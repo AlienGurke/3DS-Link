@@ -719,6 +719,10 @@ static u16 g_topRight[ROT_SLOTS][LINK_H264_WIDTH * 400];   /* the right eye (3D)
 static volatile bool g_topHas[ROT_SLOTS], g_topStereo[ROT_SLOTS];
 static bool g_topVideo = false;            /* setting: "Picture on top" */
 static volatile bool g_topWant = false;    /* asked for now (LINK_INPUT_TOP) */
+/* tiles: what the picture being received holds - LINK_FRAME_TOP / STEREO / NOBOTTOM (META 1) -
+   and whether type HALF is BC1 there (LINK_FRAME_BC1) */
+static u32 g_tileLayout = 0;
+static volatile bool g_tileBc1 = false;
 static bool g_topActive = false;           /* the top screen shows the game (not the text) */
 static volatile u16 g_h264Layout = 0;     /* LINK_FRAME_TOP / STEREO / NOBOTTOM of the frame */
 static volatile int g_rotIdx = 0;          /* the slot on the screen */
@@ -2459,10 +2463,13 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
     case LINK_CMD_VIDEOCAPS:
     {
         linkGfInit();
+        /* a new connection: what the tiles mean comes anew with its pictures */
+        g_tileBc1 = false;
+        g_tileLayout = 0;
         /* then (newer apps) whether the input packets got the WiFi priority (0 = yes) */
         u32 caps[2] = { (mvdSetup() ? (LINK_VIDCAP_H264 | LINK_VIDCAP_H264_RS | LINK_VIDCAP_TOP) : 0) |
                             LINK_VIDCAP_TILE_RS | LINK_VIDCAP_TILE_TS | LINK_VIDCAP_ECHO | LINK_VIDCAP_TILE_LZ4 | LINK_VIDCAP_TILE_LZ4X |
-                            LINK_VIDCAP_TILE_TOP,
+                            LINK_VIDCAP_TILE_TOP | LINK_VIDCAP_TILE_BC1,
                         (u32)g_tosResult };
         return sendResponse(fd, h, LINK_OK, caps, sizeof(caps));
     }
@@ -2943,8 +2950,40 @@ static void noteVideoSeq(u32 seq)
     LightLock_Unlock(&g_ackLock);
 }
 
+
+/* (2a + b) / 3 per channel (5/6/5 bits), as the PC does it (LINK_VIDCAP_TILE_BC1) */
+static inline u16 bc1Mix(u16 a, u16 b)
+{
+    u32 r = (2 * (a >> 11) + (b >> 11)) / 3;
+    u32 g = (2 * ((a >> 5) & 63) + ((b >> 5) & 63)) / 3;
+    u32 bl = (2 * (a & 31) + (b & 31)) / 3;
+    return (u16)((r << 11) | (g << 5) | bl);
+}
+
 static void decodeTileTo(int type, const u8* p, u16* dst, int W)
 {
+    if (type == LINK_TILE_HALF && g_tileBc1)
+    {
+        for (int blk = 0; blk < 4; blk++)
+        {
+            const u8* q = p + blk * 8;
+            u16 pal[4];
+            memcpy(&pal[0], q, 2);
+            memcpy(&pal[1], q + 2, 2);
+            u32 idx; memcpy(&idx, q + 4, 4);
+            pal[2] = bc1Mix(pal[0], pal[1]);
+            pal[3] = bc1Mix(pal[1], pal[0]);
+            u16* d = dst + (blk >> 1) * 4 * W + (blk & 1) * 4;
+            for (int y = 0; y < 4; y++, idx >>= 8)
+            {
+                d[y * W + 0] = pal[idx & 3];
+                d[y * W + 1] = pal[(idx >> 2) & 3];
+                d[y * W + 2] = pal[(idx >> 4) & 3];
+                d[y * W + 3] = pal[(idx >> 6) & 3];
+            }
+        }
+        return;
+    }
     switch (type)
     {
     case LINK_TILE_RAW:
@@ -3046,7 +3085,6 @@ void link_test_on_present(const u16* img);   /* only for the PC simulation */
 #endif
 
 static u32 g_tileTs = 0;   /* the PC's time of the tile picture being received (0 = none) */
-static u32 g_tileLayout = 0;   /* what it holds: LINK_FRAME_TOP / STEREO / NOBOTTOM (META 1) */
 static u64 rotDue(u32 ts, u64 now);
 static void presentFrame(void)
 {
@@ -3630,7 +3668,11 @@ static void tileData(const u8* buf, size_t n)
         if (type == LINK_TILE_META)
         {
             if (idx == LINK_TILE_META_TIME) memcpy(&g_tileTs, p, 4);   /* when the PC made the picture */
-            else if (idx == LINK_TILE_META_LAYOUT) memcpy(&g_tileLayout, p, 4);
+            else if (idx == LINK_TILE_META_LAYOUT)
+            {
+                memcpy(&g_tileLayout, p, 4);
+                g_tileBc1 = (g_tileLayout & LINK_FRAME_BC1) != 0;
+            }
             p += size;
             continue;
         }
