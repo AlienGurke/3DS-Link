@@ -123,7 +123,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
-    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND,
+    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH,
     S_COUNT
 };
 
@@ -173,6 +173,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
+        "smooth (a bit later)",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -220,6 +221,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
+        "ruhig (etwas später)",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -251,7 +253,7 @@ static const char* const g_strKeys[] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
-    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound",
+    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -713,7 +715,7 @@ static volatile int g_vidW = 256, g_vidH = 192;
    framebuffer, two buffers so the screen never gets a half written one */
 /* decoded H.264 pictures wait here until they are due: shown at the same steady pace the
    PC made them, not whenever the WiFi happened to bring them (that looked like micro lags) */
-#define ROT_SLOTS 4
+#define ROT_SLOTS 12   /* (12: room for the "smooth" picture timing, 150 ms at 60 a second plus decoding) */
 static u16 g_rotImage[ROT_SLOTS][LINK_H264_WIDTH * LINK_H264_HEIGHT];
 /* the top screen (LINK_FRAME_TOP), turned like its framebuffer; g_topHas: that picture had it */
 static u16 g_topImage[ROT_SLOTS][LINK_H264_WIDTH * 400];
@@ -3163,6 +3165,10 @@ static volatile bool g_allowGlitch = true;
 /* option: a smaller wait for late pictures (less delay; a late picture then stands one
    refresh longer more often) */
 static volatile bool g_fastPic = false;
+/* option "smooth": a buffer against the WiFi's short pauses (100-250 ms seen in the logs:
+   everything stops, then comes at once) - pictures wait up to 150 ms, so they still come out
+   evenly; the picture is that much later */
+static volatile bool g_smoothPic = false;
 static u32 g_h264Ts = 0;           /* the PC's time of the frame being received (0 = none) */
 static int g_h264Got = 0, g_h264Total = -1;
 static u32 g_h264Size = 0;
@@ -3192,13 +3198,21 @@ static u64 rotDue(u32 ts, u64 now)
     }
     /* 97 of 100 recent pictures were here by then (tiles vary more in size than H.264);
        fast: 75 of 100, never more than 20 ms extra */
-    const int pct = g_fastPic ? 75 : 97;
-    const s32 cap = g_fastPic ? 20 : 50;
+    const int pct = g_smoothPic ? 99 : g_fastPic ? 75 : 97;
+    const s32 cap = g_smoothPic ? 150 : g_fastPic ? 20 : 50;
     s32 lo = tmp[0], hi = tmp[(n * pct) / 100 < n ? (n * pct) / 100 : n - 1];
     if (hi - lo > cap) hi = lo + cap;
     /* the wait itself only moves slowly: else its own wobble makes the pictures uneven */
     static s32 cur;
+    static int fall = 0;
     if (n == 1) cur = hi;
+    else if (g_smoothPic)
+    {
+        /* smooth: up at once (the pause that just came is waited out from now on), down
+           slowly (1 ms every 4 pictures) */
+        if (hi > cur) cur = hi;
+        else if (hi < cur && ++fall >= 4) { cur -= 1; fall = 0; }
+    }
     else if (hi > cur) cur += hi - cur > 2 ? 2 : hi - cur;
     else if (hi < cur) cur -= 1;
     /* A picture far "earlier" than all before it: the emulator's time jumped ahead of the
@@ -4331,6 +4345,7 @@ static void loadConfig(void)
         else if (sscanf(line, "statusbar=%d", &v) == 1) g_statusBar = v != 0;
         else if (sscanf(line, "glitch=%d", &v) == 1) g_allowGlitch = v != 0;
         else if (sscanf(line, "fastpic=%d", &v) == 1) g_fastPic = v != 0;
+        else if (sscanf(line, "smoothpic=%d", &v) == 1) g_smoothPic = v != 0;
         else if (sscanf(line, "timejump=%lld", &ll) == 1) g_ownJump = (s64)ll;
         else if (sscanf(line, "penaltystep=%d", &v) == 1) g_penaltyStep = v;
         else if (sscanf(line, "penaltydays=%d", &v) == 1) g_penaltyDays = v >= 1 && v <= 30 ? v : 3;
@@ -4380,6 +4395,7 @@ static void saveConfigLocked(void)
     fprintf(f, "statusbar=%d\n", g_statusBar ? 1 : 0);
     fprintf(f, "glitch=%d\n", g_allowGlitch ? 1 : 0);
     fprintf(f, "fastpic=%d\n", g_fastPic ? 1 : 0);
+    fprintf(f, "smoothpic=%d\n", g_smoothPic ? 1 : 0);
     fprintf(f, "timejump=%lld\n", (long long)g_ownJump);
     fprintf(f, "penaltystep=%d\n", g_penaltyStep);
     fprintf(f, "penaltydays=%d\n", g_penaltyDays);
@@ -6157,7 +6173,10 @@ int main(int argc, char** argv)
                     saveConfig();
                     break;
                 case MI_PACE:
-                    g_fastPic = !g_fastPic;
+                    /* even -> fast -> smooth -> even */
+                    if (g_smoothPic) { g_smoothPic = false; g_fastPic = false; }
+                    else if (g_fastPic) { g_fastPic = false; g_smoothPic = true; }
+                    else g_fastPic = true;
                     saveConfig();
                     break;
                 case MI_TOPVIDEO:
@@ -6586,7 +6605,7 @@ int main(int argc, char** argv)
                 case MI_FFSOUND: snprintf(label, sizeof(label), "%s: %s", T(S_M_FFSOUND), g_ffSound ? T(S_ON) : T(S_OFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
                 case MI_GLITCH: snprintf(label, sizeof(label), "%s: %s", T(S_M_GLITCH), g_allowGlitch ? T(S_GLITCH_ALLOW) : T(S_GLITCH_NEVER)); break;
-                case MI_PACE: snprintf(label, sizeof(label), "%s: %s", T(S_M_PACE), g_fastPic ? T(S_PACE_FAST) : T(S_PACE_EVEN)); break;
+                case MI_PACE: snprintf(label, sizeof(label), "%s: %s", T(S_M_PACE), g_smoothPic ? T(S_PACE_SMOOTH) : g_fastPic ? T(S_PACE_FAST) : T(S_PACE_EVEN)); break;
                 case MI_LANG: snprintf(label, sizeof(label), "%s: %s", T(S_M_LANG), T(S_LANGNAME)); break;
                 case MI_STOP: snprintf(label, sizeof(label), "%s", T(S_M_STOP)); break;
                 case MI_CLOCK: snprintf(label, sizeof(label), "%s", T(S_M_CLOCK)); break;
