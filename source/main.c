@@ -321,9 +321,8 @@ static void loadLanguageFiles(void)
 }
 
 /* the texts say "melonDS"; with another emulator its name is put in */
-static void putEmulatorName(char* s, size_t size)
+static void putEmulatorNameAs(char* s, size_t size, const char* name)
 {
-    const char* name = emulatorName();
     if (strcmp(name, "melonDS") == 0) return;
     char out[160];
     size_t o = 0;
@@ -339,6 +338,7 @@ static void putEmulatorName(char* s, size_t size)
     out[o] = 0;
     snprintf(s, size, "%s", out);
 }
+static void putEmulatorName(char* s, size_t size) { putEmulatorNameAs(s, size, emulatorName()); }
 
 static void applyLanguage(void)
 {
@@ -347,11 +347,21 @@ static void applyLanguage(void)
     {
         utf8ToCp437(g_tr[i], sizeof(g_tr[i]), g_custom[g_lang][i][0] ? g_custom[g_lang][i] : g_strs[g_lang][i]);
         /* texts that name a particular emulator keep their name */
-        if (i != S_TAB_DS && i != S_TAB_3DS && i != S_NEED_MELONDS && i != S_NEED_AZAHAR)
+        if (i != S_TAB_DS && i != S_TAB_3DS && i != S_NEED_MELONDS && i != S_NEED_AZAHAR && i != S_STARTING)
             putEmulatorName(g_tr[i], sizeof(g_tr[i]));
     }
 }
 #define T(id) (g_tr[id])
+
+/* "Starting game - waiting for ...": the emulator that starts it (DS game melonDS, 3DS game
+   Azahar) - not the one that happens to be active (it said "Azahar" for a DS game) */
+static const char* startingText(bool azahar)
+{
+    static char buf[2][96];
+    snprintf(buf[azahar], sizeof(buf[0]), "%s", T(S_STARTING));
+    if (azahar) putEmulatorNameAs(buf[1], sizeof(buf[1]), "Azahar");
+    return buf[azahar];
+}
 
 /* text from melonDS arrives as UTF-8 */
 static void setStatusText(const char* s)
@@ -695,6 +705,8 @@ static u64 g_playLogOpen = 0;             /* the game noted as started, not yet 
 static volatile u32 g_sockGen = 0;               /* bumped after waking up: sockets are made anew */
 static volatile bool g_netPause = false;         /* the socket service is being restarted: hands off */
 static volatile bool g_wokeUp = false;           /* woke up, not yet connected to melonDS again */
+static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
+static volatile u32 g_wakeConnectGen = 0;        /* ... at the last wake up */
 /* save backups on the PC, listed on the 3DS (guarded by g_lock) */
 #define BAK_MAX 14
 static volatile bool g_bakOpen = false, g_bakWaiting = false;
@@ -1018,7 +1030,7 @@ static void requestLaunch(int idx)
     g_haveEvent = 1u << 0;
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", base);
     snprintf(g_lastGame, sizeof(g_lastGame), "%s", name);
-    snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_STARTING));
+    snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(false));
     LightLock_Unlock(&g_lock);
 
     g_gameStarted = true;
@@ -1115,7 +1127,7 @@ static void requestLaunchLib(int idx)
     g_event.savePathLen = 0;
     g_haveEvent = 1u << 1;
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", g->name);
-    snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_STARTING));
+    snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(true));
     LightLock_Unlock(&g_lock);
     g_gameStarted = true;
     g_launchPending = true;
@@ -1548,6 +1560,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             if (client != LINK_CLIENT_AZAHAR) client = LINK_CLIENT_MELONDS;
             *ci = CI(client);
             g_connected[*ci] = true;
+            g_connectGen++;
             g_playingTid[*ci] = 0;   /* told anew by this connection */
             /* it becomes the active one if that one is not connected (or it is it anyway),
                or if a game picked for it waits */
@@ -1919,7 +1932,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (name[0])
         {
             /* the game runs: "Starting game - waiting..." is over */
-            if (strcmp(g_statusText, T(S_STARTING)) == 0) g_statusText[0] = 0;
+            if (strcmp(g_statusText, startingText(false)) == 0 || strcmp(g_statusText, startingText(true)) == 0)
+                g_statusText[0] = 0;
             bool same = g_gameStarted && strcmp(g_currentGame, name) == 0;
             g_launchPending = false;
             snprintf(g_currentGame, sizeof(g_currentGame), "%s", name);
@@ -4328,6 +4342,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
         /* the WiFi needs a few seconds to come back; the main loop then makes
            the sockets anew (and restarts the socket service if needed) */
         g_lidClosed = false;
+        g_wakeConnectGen = g_connectGen;
         g_wokeUp = true;
         g_sockGen++;
     }
@@ -5987,7 +6002,10 @@ int main(int argc, char** argv)
         if (g_wokeUp)
         {
             u64 now = osGetTime();
-            if (g_connected[0] || g_connected[1]) { g_wokeUp = false; wakeTries = 0; wifiSince = 0; }
+            /* done once an emulator connected anew after the wake up - not when one still
+               counts as connected from before the sleep (that connection is dead; the test:
+               "waiting" for both after closing and opening, until 3DS Link restarted) */
+            if (g_connectGen != g_wakeConnectGen) { g_wokeUp = false; wakeTries = 0; wifiSince = 0; }
             else if (now - lastWakeCheck >= 250)
             {
                 lastWakeCheck = now;
