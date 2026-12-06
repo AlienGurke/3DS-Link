@@ -2910,9 +2910,9 @@ static void serverThread(void* arg)
 
 static volatile u32 g_videoFrames = 0;    /* bumps on every received packet */
 static volatile bool g_zoom = true;   /* enlarged is the default */
-/* without a picture the bottom screen is dark; it shows the DS size for a moment when the
-   setting is chosen in the menu or changed (menu, C-stick) */
-static volatile u64 g_sizeShowUntil = 0;
+/* without a picture the bottom screen is dark; it shows the DS size only while the menu's
+   cursor is on that setting */
+static volatile bool g_sizeShow = false;
 static u32 g_menuKeys = 0;            /* key presses for the game list (g_lock) */
 static int g_videoFd = -1;
 
@@ -3948,7 +3948,7 @@ static void inputThread(void* arg)
         bool capture = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen || dialog;
         /* with a 3DS game (Azahar) the C-stick belongs to the game */
         bool native = NATIVE();
-        if ((down & KEY_CSTICK_UP) && !dialog && !native) { g_zoom = !g_zoom; g_sizeShowUntil = osGetTime() + 3000; }
+        if ((down & KEY_CSTICK_UP) && !dialog && !native) g_zoom = !g_zoom;
         if ((down & KEY_CSTICK_DOWN) && !dialog && !native)
         {
             if (!g_menuOpen) { g_menuOpen = true; g_linkMenuOpen = false; g_bakOpen = false; g_clockOpen = false; g_timeOpen = false; }
@@ -4119,16 +4119,21 @@ static void fillRect(u16* fb, int x0, int y0, int w, int h, u16 c)
     }
 }
 
-static void drawBottom(bool haveVideo, bool zoom)
+static void drawBottom(bool haveVideo, bool zoom, bool sizeShow)
 {
     u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     const u16 bg = LINK_RGB565(0x10, 0x10, 0x14);
     const u16 frame = LINK_RGB565(0x50, 0x50, 0x60);
     const u16 empty = 0;   /* no picture: black, like a 3DS whose game draws nothing yet */
 
-    /* No picture: the screen is dark then; this is only seen for a moment when the DS size
-       is chosen - the area a DS picture fills, with a frame (never all black: with the 3DS's
-       power saving on, an all-black picture made the backlight dim and flicker) */
+    /* No picture: the screen is dark then, and black (the HOME menu turns its light on for a
+       moment). Only while the DS size is chosen: the area a DS picture fills, with a frame
+       (not all black: with the 3DS's power saving on, that made the backlight flicker) */
+    if (!haveVideo && !sizeShow)
+    {
+        fillRect(fb, 0, 0, 320, 240, 0);
+        return;
+    }
     if (!haveVideo)
     {
         const u16 area = LINK_RGB565(0x30, 0x30, 0x38);
@@ -5633,7 +5638,7 @@ int main(int argc, char** argv)
 
         /* redraw when something changed; both buffers need it (double buffering) */
         static bool lastSizeShow = false;
-        bool sizeShow = !haveVideo && osGetTime() < g_sizeShowUntil;
+        bool sizeShow = !haveVideo && g_sizeShow && g_linkMenuOpen;
         if (newPicture || g_videoFrames != lastVideoFrames || zoom != lastZoom || haveVideo != lastHaveVideo ||
             sizeShow != lastSizeShow)
             redrawBoth = 2;
@@ -5645,7 +5650,7 @@ int main(int argc, char** argv)
         if (g_videoOff) redrawBoth = 2;   /* screen is dark; draw again once it is back on */
         else if (redrawBoth > 0)
         {
-            drawBottom(haveVideo, zoom);
+            drawBottom(haveVideo, zoom, sizeShow);
             redrawBoth--;
         }
 
@@ -5872,8 +5877,6 @@ int main(int argc, char** argv)
         }
 
         /* the menu: only what makes sense right now */
-        static bool cursorOnSize = false;   /* set below; one frame late is fine */
-        if (cursorOnSize && g_linkMenuOpen && osGetTime() + 500 > g_sizeShowUntil) g_sizeShowUntil = osGetTime() + 500;
         enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[16], itemCount = 0;
         bool playing = g_gameStarted && !g_launchPending;
@@ -6011,7 +6014,7 @@ int main(int argc, char** argv)
                     g_haveResumeEv |= ACTIVE_BIT;
                     break;
                 case MI_GAMES: g_linkMenuOpen = false; g_menuOpen = true; break;
-                case MI_DISPLAY: g_zoom = !g_zoom; g_sizeShowUntil = osGetTime() + 3000; break;
+                case MI_DISPLAY: g_zoom = !g_zoom; break;
                 case MI_SHOTMODE:
                     g_shotMode = (g_shotMode + 1) % LINK_SHOT_MODES;
                     saveConfig();
@@ -6459,7 +6462,7 @@ int main(int argc, char** argv)
                 }
                 default: snprintf(label, sizeof(label), "%s", T(S_M_QUIT)); break;
                 }
-                if (i == linkCursor) cursorOnSize = items[i] == MI_DISPLAY;
+                if (i == linkCursor) g_sizeShow = items[i] == MI_DISPLAY;
                 if (i == linkCursor) setLine(12 + i, "\x1b[47;30m> %-46.46s", label);
                 else setLine(12 + i, "  %-46.46s", label);
             }
