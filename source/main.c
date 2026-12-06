@@ -5886,7 +5886,7 @@ int main(int argc, char** argv)
 
         /* the menu: only what makes sense right now */
         enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
-        int items[16], itemCount = 0;
+        int items[32], itemCount = 0;   /* (every MI_* at most once) */
         bool playing = g_gameStarted && !g_launchPending;
         if (g_gameStarted) items[itemCount++] = MI_BACK;
         items[itemCount++] = MI_GAMES;
@@ -5913,7 +5913,7 @@ int main(int argc, char** argv)
         /* the DS sizes: only where DS games are - melonDS runs one, or the DS list is open */
         bool dsHere = g_connected[0] && (g_gameStarted ? !native : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
-        if (dsHere && g_mvdReady && g_topVideo) items[itemCount++] = MI_TOPSIZE;
+        if (dsHere && g_mvdReady) items[itemCount++] = MI_TOPSIZE;
         items[itemCount++] = MI_BOTTOM;
         /* the top screen too: 3DS games (Azahar: video or tiles), DS games (melonDS: video,
            New 3DS) */
@@ -6323,10 +6323,8 @@ int main(int argc, char** argv)
         }
         setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
                 in.haveUdpPeer ? T(S_ACTIVE) : "-", T(S_PICTURE), haveVideo ? "\x1b[32m" : "\x1b[90m", haveVideo ? "ok" : "-");
-        /* the DS size only where DS games are (melonDS runs one, or the DS list is open) */
-        if (g_connected[0] && (g_gameStarted ? !native : g_tab == 0))
-            setLine(6, "%-12s %s", T(S_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL));
-        else setLine(6, "%s", "");
+        /* (the DS sizes are in the menu, where DS games are) */
+        setLine(6, "%s", "");
         setLine(7, "\x1b[90m%.49s", xi);
         setLine(8, "\x1b[33m%.49s", status);
         setLine(9, "\x1b[90m%.49s", xi2);
@@ -6437,9 +6435,19 @@ int main(int argc, char** argv)
         }
         else if (g_linkMenuOpen)
         {
+            /* rows 12-25: 14 items at most; a longer menu scrolls with the cursor (the test
+               with melonDS in a game: 16 items, the last ones were drawn over the hint row
+               and the two took turns - flickering) */
+            enum { MENU_ROWS = 14 };
+            static int linkScroll = 0;
+            if (linkCursor < linkScroll) linkScroll = linkCursor;
+            if (linkCursor >= linkScroll + MENU_ROWS) linkScroll = linkCursor - MENU_ROWS + 1;
+            if (linkScroll > itemCount - MENU_ROWS) linkScroll = itemCount - MENU_ROWS;
+            if (linkScroll < 0) linkScroll = 0;
+            const int shown = itemCount - linkScroll < MENU_ROWS ? itemCount - linkScroll : MENU_ROWS;
             setLine(10, "\x1b[36m%s", T(S_MENU_TITLE));
-            setLine(11, "");
-            for (int i = 0; i < itemCount; i++)
+            setLine(11, linkScroll > 0 ? "\x1b[90m  \x1e" : "");
+            for (int i = linkScroll; i < linkScroll + shown; i++)
             {
                 char label[64];
                 switch (items[i])
@@ -6480,11 +6488,12 @@ int main(int argc, char** argv)
                 default: snprintf(label, sizeof(label), "%s", T(S_M_QUIT)); break;
                 }
                 if (i == linkCursor) g_sizeShow = items[i] == MI_DISPLAY;
-                if (i == linkCursor) setLine(12 + i, "\x1b[47;30m> %-46.46s", label);
-                else setLine(12 + i, "  %-46.46s", label);
+                if (i == linkCursor) setLine(12 + i - linkScroll, "\x1b[47;30m> %-46.46s", label);
+                else setLine(12 + i - linkScroll, "  %-46.46s", label);
             }
-            for (int r = 12 + itemCount; r < 26; r++) setLine(r, "");
-            setLine(26, "\x1b[90m%s", T(S_MENU_HINT));
+            for (int r = 12 + shown; r < 26; r++) setLine(r, "");
+            if (linkScroll + shown < itemCount) setLine(26, "\x1b[90m\x1f %s", T(S_MENU_HINT));
+            else setLine(26, "\x1b[90m%s", T(S_MENU_HINT));
         }
         else if (g_clockOpen)
         {
