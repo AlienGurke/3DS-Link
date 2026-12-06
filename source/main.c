@@ -130,10 +130,10 @@ enum StrId
 static const char* const g_strs[LANG_COUNT][S_COUNT] = {
     {   /* English */
         "3DS Link", "IP address:", "connected", "waiting...", "Controls:", "active", "Picture:",
-        "Display:", "Enlarged", "Original (1:1)", "Pick a game", "No .nds files found.",
+        "DS size:", "Enlarged", "Original (1:1)", "Pick a game", "No .nds files found.",
         "A start  X fav  Y reload  L/R tab", "A start  X fav  Y reload  L/R tab  B back", "Running:",
         "SELECT+START: menu   L+R+SELECT+START hold: quit", "C-stick: down = games, up = display",
-        "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "Display",
+        "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "DS size",
         "Turn top screen off", "Screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
         "A select   B close", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
@@ -172,14 +172,14 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "No, someone else's PC (only play)", "Ask later",
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
-        "Picture on top",
+        "Top screen picture",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
-        "Anzeige:", "Vergrößert", "Original (1:1)", "Spiel wählen", "Keine .nds-Dateien gefunden.",
+        "DS-Größe:", "Vergrößert", "Original (1:1)", "Spiel wählen", "Keine .nds-Dateien gefunden.",
         "A Start  X Favorit  Y neu  L/R Tab", "A Start  X Favorit  Y neu  L/R Tab  B zurück", "Läuft:",
         "SELECT+START: Menü   L+R+SELECT+START halten: Ende", "C-Stick: runter = Spiele, hoch = Anzeige",
-        "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "Anzeige",
+        "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe",
         "Oberen Bildschirm ausschalten", "Screenshot (wird am PC gespeichert)", "Sprache",
         "Zurück zum Spiel", "App beenden", "A auswählen   B schließen",
         "Starte Spiel - warte auf melonDS...", "Screenshot angefordert", "melonDS ist nicht verbunden",
@@ -717,7 +717,7 @@ static u16 g_rotImage[ROT_SLOTS][LINK_H264_WIDTH * LINK_H264_HEIGHT];
 static u16 g_topImage[ROT_SLOTS][LINK_H264_WIDTH * 400];
 static u16 g_topRight[ROT_SLOTS][LINK_H264_WIDTH * 400];   /* the right eye (3D) */
 static volatile bool g_topHas[ROT_SLOTS], g_topStereo[ROT_SLOTS];
-static bool g_topVideo = false;            /* setting: "Picture on top" */
+static bool g_topVideo = false;            /* setting: "Top screen picture" */
 static volatile bool g_topWant = false;    /* asked for now (LINK_INPUT_TOP) */
 /* tiles: what the picture being received holds - LINK_FRAME_TOP / STEREO / NOBOTTOM (META 1) -
    and whether type HALF is BC1 there (LINK_FRAME_BC1) */
@@ -5890,7 +5890,7 @@ int main(int argc, char** argv)
         if (g_tab == 1) bakGame = -1;   /* the 3DS list: Azahar's backups */
         if (bakGame >= 0 && g_connected[0] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
-        if (!native) items[itemCount++] = MI_DISPLAY;
+        if (!native || g_connected[0]) items[itemCount++] = MI_DISPLAY;   /* melonDS setting */
         items[itemCount++] = MI_BOTTOM;
         /* the top screen too: 3DS games (Azahar) with H.264 (New 3DS) for now */
         if (g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_TOPVIDEO;
@@ -6298,7 +6298,7 @@ int main(int argc, char** argv)
         }
         setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
                 in.haveUdpPeer ? T(S_ACTIVE) : "-", T(S_PICTURE), haveVideo ? "\x1b[32m" : "\x1b[90m", haveVideo ? "ok" : "-");
-        setLine(6, "%-12s %s", T(S_DISPLAY), zoom && !native ? T(S_ENLARGED) : T(S_ORIGINAL));
+        setLine(6, "%-12s %s", T(S_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL));
         setLine(7, "\x1b[90m%.49s", xi);
         setLine(8, "\x1b[33m%.49s", status);
         setLine(9, "\x1b[90m%.49s", xi2);

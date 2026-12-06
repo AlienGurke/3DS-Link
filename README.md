@@ -10,8 +10,8 @@ In Azahar: **3DS Link → Mit 3DS verbinden…** und die IP eingeben. Die App er
 Azahar von selbst:
 - Tasten, Circle Pad, C-Stick, ZL/ZR und der Touchscreen gehen an das 3DS-Spiel.
 - Der untere Bildschirm des Spiels erscheint 1:1 auf dem 3DS.
-- Die Spieleliste und die DS-Menüpunkte (Anzeige, Screenshots, Backups) sind
-  ausgeblendet; SELECT+START öffnet weiter das Menü.
+- Die Spieleliste und die DS-Menüpunkte (Screenshots, Backups) sind ausgeblendet;
+  *DS-Größe* bleibt, solange melonDS auch verbunden ist; SELECT+START öffnet weiter das Menü.
 - In den Texten steht „Azahar“ statt „melonDS“.
 - Beim Verbinden übernimmt Azahar die Miis des 3DS (Mii-Maker-Datenbank), damit
   Spiele wie Pokémon Rumble World einen Mii finden. Azahars eigene Datenbank wird
@@ -102,7 +102,7 @@ gibt es keine halb alten, halb neuen Bilder. Die Datenrate passt sich ans WLAN a
 **melonDS-Link-Menü:** SELECT + START zusammen drücken (das Spiel bekommt dabei
 nichts davon mit). Es zeigt nur, was gerade passt:
 - *Zurück zum Spiel*, *Spieleliste*, *Screenshot*
-- *Anzeige* (Vergrößert/Original)
+- *DS-Größe* (Vergrößert/Original)
 - *Bild unten an/aus*: aus = melonDS schickt kein Bild mehr, der untere 3DS-Bildschirm
   wird dunkel, Touch und Tasten funktionieren weiter (wird gespeichert, Standard: an)
 - *Oberen Bildschirm ausschalten* (spart Akku, geht beim nächsten Menü wieder an)
