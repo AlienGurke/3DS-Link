@@ -5699,6 +5699,10 @@ int main(int argc, char** argv)
                          (now + 4 + 17 >= slotTime && due + 25 < now);   /* far behind: catch up */
                 }
                 else ok = due <= now + 8;   /* shown at the next refresh: within half a refresh */
+                /* Clearly overdue (after a WiFi pause several pictures came at once): the
+                   newest of them at once, not one per refresh - that looked like a short fast
+                   forward after each pause */
+                if (due + 50 < now) ok = true;
                 if (ok || w - shownNo >= 3) { pick = slot; pickNo = no; }
             }
             if (pick >= 0)
