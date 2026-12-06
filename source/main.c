@@ -4378,8 +4378,19 @@ static void loadConfig(void)
 }
 
 static void saveConfigLocked(void);
-/* (also from the play-log thread: one at a time) */
+static void saveConfigNow(void);
+/* the settings file is written by a background thread (see playLogThread): writing it in the
+   main loop made every switch in the menu wait for the SD card */
+static volatile bool g_cfgDirty = false;
+static bool playLogSignalCfg(void);
 static void saveConfig(void)
+{
+    g_cfgDirty = true;
+    if (!playLogSignalCfg()) { g_cfgDirty = false; saveConfigNow(); }
+}
+
+/* (from the main loop or the background thread: one at a time) */
+static void saveConfigNow(void)
 {
     static LightLock lock;
     static bool init = false;
@@ -4796,6 +4807,8 @@ static void playLogThread(void* arg)
     {
         LightEvent_Wait(&g_playEvent);
         if (g_playQuit) return;
+        if (g_cfgDirty) { g_cfgDirty = false; saveConfigNow(); }
+        if (g_playWant == g_playLogOpen) continue;
         u64 want;
         do
         {
@@ -4811,6 +4824,14 @@ static void playLogStartThread(void)
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     g_playThread = threadCreate(playLogThread, NULL, 0x8000, prio + 1, -2, false);
+}
+
+/* the settings changed: the background thread writes them (false: no thread, write now) */
+static bool playLogSignalCfg(void)
+{
+    if (!g_playThread) return false;
+    LightEvent_Signal(&g_playEvent);
+    return true;
 }
 
 /* from the main loop: what runs now (0: nothing) */
@@ -4831,6 +4852,7 @@ static void playLogStopThread(void)
     threadJoin(g_playThread, U64_MAX);
     threadFree(g_playThread);
     g_playThread = NULL;
+    if (g_cfgDirty) { g_cfgDirty = false; saveConfigNow(); }   /* nothing of it lost */
 }
 
 /* ------------------------------------------------------------------ */
