@@ -5667,6 +5667,11 @@ int main(int argc, char** argv)
                 }
                 g_topActive = active;
                 topRedraw = 2;
+                /* consoleInit swaps the buffers of both screens: the bottom one moved on by one
+                   without being drawn, and its other buffer kept the last game picture - shown
+                   every second frame from then on (the flicker after a game ended, the game
+                   picture faint behind the 3DS Link screen). Both bottom buffers anew. */
+                redrawBoth = 2;
             }
             if (g_topActive && newPicture) topRedraw = 2;   /* both buffers */
             if (g_topActive && topRedraw > 0)
