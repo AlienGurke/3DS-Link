@@ -5392,6 +5392,9 @@ static void archiveThread(void* arg)
 {
     const bool onlyHistory = arg != NULL;
     g_arcBusy = true;
+    /* (at the start: what the Activity Log holds, for checking - here, not in the main loop:
+       reading it took a while and 3DS Link waited) */
+    if (!onlyHistory) playHistoryDump("app start");
     u64 t0 = osGetTime();
     int added = archiveSync();
     if (!onlyHistory) archiveConsole();
@@ -5508,7 +5511,6 @@ int main(int argc, char** argv)
        before the app ended unexpectedly gets its end now */
     archiveInit();
     loadPcs();
-    playHistoryDump("app start");
     if (g_playLogOpen) playLogTick(false, 0);
     playLogStartThread();
     archiveStart(false);
