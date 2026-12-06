@@ -1,52 +1,13 @@
-name: 3DS-Link
-
-on:
-  push:
-    branches: [ master ]
-  pull_request:
-  workflow_dispatch:
-
+name: addr
+on: push
 jobs:
   build:
-    name: 3dsx
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm:latest
     steps:
-    - name: Check out sources
-      uses: actions/checkout@v6
-    - name: Build
-      run: make
-    - uses: actions/upload-artifact@v7
-      with:
-        name: 3dsx-build
-        path: |
-          3DS-Link.3dsx
-          3DS-Link.elf
-
-  # makerom needs a newer glibc than the devkitPro container has
-  cia:
-    name: cia
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-    - name: Check out sources
-      uses: actions/checkout@v6
-    - uses: actions/download-artifact@v7
-      with:
-        name: 3dsx-build
-        path: .
-    - name: Cache makerom/bannertool
-      uses: actions/cache@v4
-      with:
-        path: cia/.tools
-        key: cia-tools-v1
-    - name: Build .cia (install with FBI for a Home Menu icon)
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: sh cia/build-cia.sh 3DS-Link.elf 3DS-Link.cia
-    - uses: actions/upload-artifact@v7
-      with:
-        name: 3DS-Link
-        path: |
-          3DS-Link.cia
-          3DS-Link.3dsx
+    - uses: actions/checkout@v6
+    - run: make
+    - run: |
+        for a in 0x1009ec 0x107f5c 0x1260f4 0x133ea4 0x126dc4 0x125cac 0x126c10 0x112efc 0x11ccec 0x11db3c 0x11e164 0x126890 0x12771c; do
+          $DEVKITARM/bin/arm-none-eabi-addr2line -f -i -e 3DS-Link.elf $a; done
+        $DEVKITARM/bin/arm-none-eabi-objdump -d 3DS-Link.elf --start-address=0x1009c0 --stop-address=0x100a00
