@@ -5853,7 +5853,16 @@ int main(int argc, char** argv)
         else if (wasLidDark) setTopBacklight(true);
         wasLidDark = lidDark;
         if (!lidDark && g_topOff && (g_menuOpen || g_linkMenuOpen || g_clockOpen || g_timeOpen || askActive || localAsk != LA_NONE)) setTopBacklight(true);
-        setBottomBacklight(!g_videoOff && !lidDark);
+        /* no picture (no game, or it ended) for 2 s: the bottom screen dark as well - it would
+           only show the empty 3DS Link screen. Its light comes back with the next picture. */
+        {
+            static u64 noPicSince = 0;
+            u64 now = osGetTime();
+            if (haveVideo) noPicSince = 0;
+            else if (!noPicSince) noPicSince = now;
+            bool idleDark = !haveVideo && now - noPicSince > 2000;
+            setBottomBacklight(!g_videoOff && !lidDark && !idleDark);
+        }
 
         /* the menu: only what makes sense right now */
         enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
