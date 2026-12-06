@@ -4123,6 +4123,18 @@ static void drawBottom(bool haveVideo, bool zoom, bool touching, int tx, int ty)
     const u16 frame = LINK_RGB565(0x50, 0x50, 0x60);
     const u16 empty = 0;   /* no picture: black, like a 3DS whose game draws nothing yet */
 
+    /* No picture (no game, or it ended): the screen as after starting 3DS Link - never all
+       black. With the 3DS's power saving on, an all-black bottom screen made its backlight
+       dim and flicker (it adjusts to the picture), each time a game on the PC ended. */
+    if (!haveVideo)
+    {
+        fillRect(fb, 0, 0, 320, 240, bg);
+        fillRect(fb, LINK_DS_OFFSET_X - 2, LINK_DS_OFFSET_Y - 2, 260, 196, frame);
+        fillRect(fb, LINK_DS_OFFSET_X, LINK_DS_OFFSET_Y, 256, 192, empty);
+        if (touching) fillRect(fb, tx - 2, ty - 2, 5, 5, LINK_RGB565(0xE0, 0x60, 0x60));
+        return;
+    }
+
     if (g_vidW == 320)
     {
         /* 3DS bottom screen (Azahar): exactly the size of ours */
