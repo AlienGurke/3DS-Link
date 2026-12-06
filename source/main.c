@@ -4356,7 +4356,19 @@ static void loadConfig(void)
     fclose(f);
 }
 
+static void saveConfigLocked(void);
+/* (also from the play-log thread: one at a time) */
 static void saveConfig(void)
+{
+    static LightLock lock;
+    static bool init = false;
+    if (!init) { LightLock_Init(&lock); init = true; }   /* (first called from the main thread) */
+    LightLock_Lock(&lock);
+    saveConfigLocked();
+    LightLock_Unlock(&lock);
+}
+
+static void saveConfigLocked(void)
 {
     FILE* f = fopen(CONFIG_PATH, "w");
     if (!f) return;
@@ -4745,6 +4757,58 @@ static void playLogTick(bool on, u64 gameTid)
     LightLock_Unlock(&g_lock);
     saveConfig();
     playHistoryDump(ok ? "after a note" : "a note did not match");
+}
+
+/* The notes go to the Activity Log in a thread of their own: each one makes the system write
+   its log (with reading it back, 4 notes when a game ends took ~5 s), and in the main loop
+   3DS Link took no buttons meanwhile. The main loop only says what is running now. */
+static Thread g_playThread;
+static LightEvent g_playEvent;
+static volatile u64 g_playWant = 0;
+static volatile bool g_playQuit = false;
+
+static void playLogThread(void* arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        LightEvent_Wait(&g_playEvent);
+        if (g_playQuit) return;
+        u64 want;
+        do
+        {
+            want = g_playWant;
+            playLogTick(want != 0, want);
+        } while (want != g_playWant && !g_playQuit);
+    }
+}
+
+static void playLogStartThread(void)
+{
+    LightEvent_Init(&g_playEvent, RESET_ONESHOT);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    g_playThread = threadCreate(playLogThread, NULL, 0x8000, prio + 1, -2, false);
+}
+
+/* from the main loop: what runs now (0: nothing) */
+static void playLogWant(u64 tid)
+{
+    if (!g_playThread) { playLogTick(tid != 0, tid); return; }
+    if (tid == g_playWant) return;
+    g_playWant = tid;
+    LightEvent_Signal(&g_playEvent);
+}
+
+/* before the app ends: the thread done (the last note then in the main thread) */
+static void playLogStopThread(void)
+{
+    if (!g_playThread) return;
+    g_playQuit = true;
+    LightEvent_Signal(&g_playEvent);
+    threadJoin(g_playThread, U64_MAX);
+    threadFree(g_playThread);
+    g_playThread = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -5446,6 +5510,7 @@ int main(int argc, char** argv)
     loadPcs();
     playHistoryDump("app start");
     if (g_playLogOpen) playLogTick(false, 0);
+    playLogStartThread();
     archiveStart(false);
     loadFavs();
     scanGames();
@@ -5788,7 +5853,7 @@ int main(int argc, char** argv)
                     if (tid && (g_playLogFailed & playKind(tid))) tid = 0;
                 }
                 LightLock_Unlock(&g_lock);
-                playLogTick(tid != 0, tid);
+                playLogWant(tid);
             }
         }
 
@@ -6710,6 +6775,7 @@ int main(int argc, char** argv)
         g_vblankTickMs = tickMs();
     }
 
+    playLogStopThread();
     if (g_playLogOpen) playLogTick(false, 0);   /* the game counts as ended with the app */
     archiveWait();   /* the archive is never left half-written */
     g_running = false;
