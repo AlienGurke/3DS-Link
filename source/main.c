@@ -6072,8 +6072,9 @@ int main(int argc, char** argv)
         bool playing = g_gameStarted && !g_launchPending;
         if (g_gameStarted) items[itemCount++] = MI_BACK;
         items[itemCount++] = MI_GAMES;
-        if (playing && g_tcpConnected && !native) items[itemCount++] = MI_SHOT;
-        if (!native) items[itemCount++] = MI_SHOTMODE;
+        /* screenshot: melonDS and Azahar (both save it on the PC) */
+        if (playing && g_tcpConnected) items[itemCount++] = MI_SHOT;
+        items[itemCount++] = MI_SHOTMODE;
         /* backups: of the running game, else of the game selected in the list */
         int bakGame = -1;
         if (g_gameStarted && !native)
