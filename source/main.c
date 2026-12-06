@@ -4200,9 +4200,6 @@ static void drawBottom(bool haveVideo, bool zoom)
         }
     }
 
-    /* without a picture, show where the finger is */
-    if (!haveVideo && touching)
-        fillRect(fb, tx - 2, ty - 2, 5, 5, LINK_RGB565(0xE0, 0x60, 0x60));
 }
 
 /* ------------------------------------------------------------------ */
