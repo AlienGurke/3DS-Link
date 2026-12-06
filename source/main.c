@@ -226,7 +226,7 @@ static char g_tr[S_COUNT][80];   /* current language, already in code page 437 *
 
 /* the texts can be changed in sdmc:/3ds/3DS-Link/Language/<code>.txt
    (key=text, UTF-8); the files are written with all keys when missing */
-static const char* const g_strKeys[S_COUNT] = {
+static const char* const g_strKeys[] = {
     "title", "ip", "connected", "waiting", "controls", "active", "picture", "display",
     "enlarged", "original", "pick_game", "no_games", "list_hint", "list_hint_back", "running",
     "hint_menu", "hint_cstick", "hint_connect", "menu_title", "menu_games", "menu_display", "menu_topoff",
@@ -251,8 +251,10 @@ static const char* const g_strKeys[S_COUNT] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
-    "menu_top_picture",
+    "menu_top_picture", "menu_top_size", "full_screen",
 };
+/* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
+_Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
 /* the files carry a fingerprint of the built-in texts: when an app update
    changes a text, they are written anew (so the change shows up) */
 static u32 langFileVersion(void)
@@ -289,7 +291,7 @@ static void loadLanguageFiles(void)
                 *eq = 0;
                 if (strcmp(line, "version") == 0) { version = (u32)strtoul(eq + 1, NULL, 16); continue; }
                 for (int i = 0; i < S_COUNT; i++)
-                    if (strcmp(line, g_strKeys[i]) == 0)
+                    if (g_strKeys[i] && strcmp(line, g_strKeys[i]) == 0)
                     {
                         snprintf(g_custom[l][i], sizeof(g_custom[l][i]), "%s", eq + 1);
                         found++;
