@@ -1924,10 +1924,11 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         }
         else if (g_gameStarted && !g_launchPending)
         {
-            /* the game in melonDS was ended */
+            /* the game in melonDS (or Azahar) was ended */
             g_gameStarted = false;
             g_currentGame[0] = 0;
             g_sessionEnded = true;
+            g_lastVideoTime = 0;   /* its last picture is not shown again */
         }
         LightLock_Unlock(&g_lock);
         return sendResponse(fd, h, LINK_OK, NULL, 0);
@@ -5480,8 +5481,10 @@ int main(int argc, char** argv)
         }
         int listCount = g_tab == 1 ? g_libCount : g_gameCount;
 
-        /* H.264 sends nothing while the picture stands still: keep showing it */
-        bool haveVideo = g_lastVideoTime != 0 &&
+        /* H.264 sends nothing while the picture stands still: keep showing it - but only while
+           a game runs: once it ended, the 3DS Link screen as after starting (the last picture
+           stayed on the bottom screen) */
+        bool haveVideo = g_lastVideoTime != 0 && g_gameStarted &&
                          (osGetTime() - g_lastVideoTime < 3000 || (g_rotMode && g_tcpConnected));
         bool zoom = g_zoom;
 
