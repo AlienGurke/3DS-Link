@@ -134,7 +134,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A start  X fav  Y reload  L/R tab", "A start  X fav  Y reload  L/R tab  B back", "Running:",
         "SELECT+START: menu   L+R+SELECT+START hold: quit", "C-stick: down = games, up = display",
         "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "Bottom DS size",
-        "Turn top screen off", "Screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
+        "Turn top screen off", "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
         "A select   B close", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
         "A / B to choose", "PC = copied to the PC", "WiFi", "data", "Waiting:", "English",
@@ -181,7 +181,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A Start  X Favorit  Y neu  L/R Tab", "A Start  X Favorit  Y neu  L/R Tab  B zurück", "Läuft:",
         "SELECT+START: Menü   L+R+SELECT+START halten: Ende", "C-Stick: runter = Spiele, hoch = Anzeige",
         "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe unten",
-        "Oberen Bildschirm ausschalten", "Screenshot (wird am PC gespeichert)", "Sprache",
+        "Oberen Bildschirm ausschalten", "Screenshot machen (wird am PC gespeichert)", "Sprache",
         "Zurück zum Spiel", "App beenden", "A auswählen   B schließen",
         "Starte Spiel - warte auf melonDS...", "Screenshot angefordert", "melonDS ist nicht verbunden",
         "WLAN konnte nicht gestartet werden.", "Ist WLAN an? START zum Beenden.", "Mit A / B wählen",
@@ -4002,6 +4002,17 @@ static void inputThread(void* arg)
         }
         /* while a list, the menu or a question is shown, the game gets no input */
         u32 gameKeys = capture ? 0 : held;
+        /* a button still held from the menu (A on "Take screenshot", B to close) does not go to
+           the game - only once it is let go and pressed anew (it opened the manual in Rumble
+           World, where Azahar then hung) */
+        {
+            static u32 swallow = 0;
+            static bool wasCapture = false;
+            if (wasCapture && !capture) swallow = held;
+            wasCapture = capture;
+            swallow &= held;
+            gameKeys &= ~swallow;
+        }
         if (combo) gameKeys &= ~(KEY_SELECT | KEY_START | (quitCombo ? (KEY_L | KEY_R) : 0));
 
         /* HELO from the PC (keep-alive, once a second): checking every 50 ms
