@@ -5656,7 +5656,7 @@ int main(int argc, char** argv)
             static bool topStereo = false;
             bool covered = g_askActive || g_localAsk != LA_NONE || g_menuOpen || g_linkMenuOpen ||
                            g_bakOpen || g_clockOpen || g_timeOpen || g_pcAskPending;
-            g_topWant = g_topVideo && g_client == LINK_CLIENT_AZAHAR && g_tcpConnected &&
+            g_topWant = g_topVideo && (g_client == LINK_CLIENT_AZAHAR || g_mvdReady) && g_tcpConnected &&
                         g_gameStarted && !covered;
             /* on once a picture with the top screen is there; stays on in between */
             bool active = g_topWant && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
@@ -5901,8 +5901,9 @@ int main(int argc, char** argv)
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         if (!native || g_connected[0]) items[itemCount++] = MI_DISPLAY;   /* melonDS setting */
         items[itemCount++] = MI_BOTTOM;
-        /* the top screen too: 3DS games (Azahar) with H.264 (New 3DS) for now */
-        if (g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_TOPVIDEO;
+        /* the top screen too: 3DS games (Azahar: video or tiles), DS games (melonDS: video,
+           New 3DS) */
+        if (g_client == LINK_CLIENT_AZAHAR || g_mvdReady) items[itemCount++] = MI_TOPVIDEO;
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
