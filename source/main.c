@@ -5669,7 +5669,7 @@ int main(int argc, char** argv)
             /* asked for while the game runs, also while text covers it: the PC keeps sending
                the same picture, so it is back at once after a menu (the test with melonDS:
                each menu made the PC and the decoder start anew, and took a while) */
-            g_topWant = g_topVideo && (g_client == LINK_CLIENT_AZAHAR || g_mvdReady) && g_tcpConnected &&
+            g_topWant = g_topVideo && g_tcpConnected &&
                         g_gameStarted;
             /* on once a picture with the top screen is there; stays on in between */
             bool active = g_topWant && !covered && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
@@ -5913,11 +5913,10 @@ int main(int argc, char** argv)
         /* the DS sizes: only where DS games are - melonDS runs one, or the DS list is open */
         bool dsHere = g_connected[0] && (g_gameStarted ? !native : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
-        if (dsHere && g_mvdReady) items[itemCount++] = MI_TOPSIZE;
+        if (dsHere) items[itemCount++] = MI_TOPSIZE;
         items[itemCount++] = MI_BOTTOM;
-        /* the top screen too: 3DS games (Azahar: video or tiles), DS games (melonDS: video,
-           New 3DS) */
-        if (g_client == LINK_CLIENT_AZAHAR || g_mvdReady) items[itemCount++] = MI_TOPVIDEO;
+        /* the top screen too: 3DS games (Azahar) and DS games (melonDS), video or tiles */
+        items[itemCount++] = MI_TOPVIDEO;
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
