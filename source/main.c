@@ -3169,6 +3169,7 @@ static volatile bool g_fastPic = false;
    everything stops, then comes at once) - pictures wait up to 150 ms, so they still come out
    evenly; the picture is that much later */
 static volatile bool g_smoothPic = false;
+static volatile u32 g_paceGen = 0;   /* counts up when the picture timing is switched */
 static u32 g_h264Ts = 0;           /* the PC's time of the frame being received (0 = none) */
 static int g_h264Got = 0, g_h264Total = -1;
 static u32 g_h264Size = 0;
@@ -3185,7 +3186,12 @@ static u64 rotDue(u32 ts, u64 now)
     if (!ts) return now;
     u32 d = (u32)now - ts;
     s32 rel = (s32)(d - base);
-    if (!have || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
+    /* the picture timing switched: start over with it (else the wait only moved 1-2 ms per
+       picture to the new one - switching took many seconds to show) */
+    static u32 gen = 0;
+    bool restart = gen != g_paceGen;
+    gen = g_paceGen;
+    if (!have || restart || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
     win[pos] = rel;
     pos = (pos + 1) % 64;
     if (n < 64) n++;
@@ -6181,6 +6187,7 @@ int main(int argc, char** argv)
                     if (g_smoothPic) { g_smoothPic = false; g_fastPic = false; }
                     else if (g_fastPic) { g_fastPic = false; g_smoothPic = true; }
                     else g_fastPic = true;
+                    g_paceGen++;
                     saveConfig();
                     break;
                 case MI_TOPVIDEO:
