@@ -123,7 +123,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
-    S_M_TOPVIDEO,
+    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN,
     S_COUNT
 };
 
@@ -133,7 +133,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "DS size:", "Enlarged", "Original (1:1)", "Pick a game", "No .nds files found.",
         "A start  X fav  Y reload  L/R tab", "A start  X fav  Y reload  L/R tab  B back", "Running:",
         "SELECT+START: menu   L+R+SELECT+START hold: quit", "C-stick: down = games, up = display",
-        "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "DS size",
+        "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "Bottom DS size",
         "Turn top screen off", "Screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
         "A select   B close", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
@@ -172,14 +172,14 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "No, someone else's PC (only play)", "Ask later",
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
-        "Top screen picture",
+        "Top screen picture", "Top DS size", "Full screen (stretched)",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
         "DS-Größe:", "Vergrößert", "Original (1:1)", "Spiel wählen", "Keine .nds-Dateien gefunden.",
         "A Start  X Favorit  Y neu  L/R Tab", "A Start  X Favorit  Y neu  L/R Tab  B zurück", "Läuft:",
         "SELECT+START: Menü   L+R+SELECT+START halten: Ende", "C-Stick: runter = Spiele, hoch = Anzeige",
-        "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe",
+        "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe unten",
         "Oberen Bildschirm ausschalten", "Screenshot (wird am PC gespeichert)", "Sprache",
         "Zurück zum Spiel", "App beenden", "A auswählen   B schließen",
         "Starte Spiel - warte auf melonDS...", "Screenshot angefordert", "melonDS ist nicht verbunden",
@@ -219,7 +219,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Nein, fremder PC (nur spielen)", "Später fragen",
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
-        "Bild oben",
+        "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -2910,6 +2910,8 @@ static void serverThread(void* arg)
 
 static volatile u32 g_videoFrames = 0;    /* bumps on every received packet */
 static volatile bool g_zoom = true;   /* enlarged is the default */
+/* the top DS screen (melonDS, with the top screen picture): 0 1:1, 1 enlarged, 2 full screen */
+static volatile int g_topZoom = 1;
 /* without a picture the bottom screen is dark; it shows the DS size only while the menu's
    cursor is on that setting */
 static volatile bool g_sizeShow = false;
@@ -4031,7 +4033,8 @@ static void inputThread(void* arg)
             p.dsTouchX = dsX;
             p.dsTouchY = dsY;
             p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0) |
-                      (g_topWant ? LINK_INPUT_TOP : 0) | (g_videoOff ? LINK_INPUT_NOBOTTOM : 0);
+                      (g_topWant ? LINK_INPUT_TOP : 0) | (g_videoOff ? LINK_INPUT_NOBOTTOM : 0) |
+                      ((u32)g_topZoom << LINK_INPUT_TOPSIZE_SHIFT);
             p.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
                        (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
                        LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
@@ -4312,6 +4315,7 @@ static void loadConfig(void)
         long long ll;
         char dir[128];
         if (sscanf(line, "zoom=%d", &v) == 1) g_zoom = v != 0;
+        if (sscanf(line, "topzoom=%d", &v) == 1) g_topZoom = v < 0 ? 0 : v > 2 ? 2 : v;
         else if (sscanf(line, "videooff=%d", &v) == 1) g_videoOff = v != 0;
         else if (sscanf(line, "shotmode=%d", &v) == 1) g_shotMode = v >= 0 && v < LINK_SHOT_MODES ? v : 0;
         else if (sscanf(line, "statusbar=%d", &v) == 1) g_statusBar = v != 0;
@@ -4347,6 +4351,7 @@ static void saveConfig(void)
     FILE* f = fopen(CONFIG_PATH, "w");
     if (!f) return;
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
+    fprintf(f, "topzoom=%d\n", g_topZoom);
     fprintf(f, "videooff=%d\n", g_videoOff ? 1 : 0);
     fprintf(f, "shotmode=%d\n", g_shotMode);
     fprintf(f, "statusbar=%d\n", g_statusBar ? 1 : 0);
@@ -5661,10 +5666,13 @@ int main(int argc, char** argv)
             static bool topStereo = false;
             bool covered = g_askActive || g_localAsk != LA_NONE || g_menuOpen || g_linkMenuOpen ||
                            g_bakOpen || g_clockOpen || g_timeOpen || g_pcAskPending;
+            /* asked for while the game runs, also while text covers it: the PC keeps sending
+               the same picture, so it is back at once after a menu (the test with melonDS:
+               each menu made the PC and the decoder start anew, and took a while) */
             g_topWant = g_topVideo && (g_client == LINK_CLIENT_AZAHAR || g_mvdReady) && g_tcpConnected &&
-                        g_gameStarted && !covered;
+                        g_gameStarted;
             /* on once a picture with the top screen is there; stays on in between */
-            bool active = g_topWant && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
+            bool active = g_topWant && !covered && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
             if (active != g_topActive)
             {
                 if (active)
@@ -5877,7 +5885,7 @@ int main(int argc, char** argv)
         }
 
         /* the menu: only what makes sense right now */
-        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
+        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[16], itemCount = 0;
         bool playing = g_gameStarted && !g_launchPending;
         if (g_gameStarted) items[itemCount++] = MI_BACK;
@@ -5902,7 +5910,10 @@ int main(int argc, char** argv)
         if (g_tab == 1) bakGame = -1;   /* the 3DS list: Azahar's backups */
         if (bakGame >= 0 && g_connected[0] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
-        if (!native || g_connected[0]) items[itemCount++] = MI_DISPLAY;   /* melonDS setting */
+        /* the DS sizes: only where DS games are - melonDS runs one, or the DS list is open */
+        bool dsHere = g_connected[0] && (g_gameStarted ? !native : g_tab == 0);
+        if (dsHere) items[itemCount++] = MI_DISPLAY;
+        if (dsHere && g_mvdReady && g_topVideo) items[itemCount++] = MI_TOPSIZE;
         items[itemCount++] = MI_BOTTOM;
         /* the top screen too: 3DS games (Azahar: video or tiles), DS games (melonDS: video,
            New 3DS) */
@@ -6015,6 +6026,7 @@ int main(int argc, char** argv)
                     break;
                 case MI_GAMES: g_linkMenuOpen = false; g_menuOpen = true; break;
                 case MI_DISPLAY: g_zoom = !g_zoom; break;
+                case MI_TOPSIZE: g_topZoom = (g_topZoom + 1) % 3; saveConfig(); break;
                 case MI_SHOTMODE:
                     g_shotMode = (g_shotMode + 1) % LINK_SHOT_MODES;
                     saveConfig();
@@ -6311,7 +6323,10 @@ int main(int argc, char** argv)
         }
         setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
                 in.haveUdpPeer ? T(S_ACTIVE) : "-", T(S_PICTURE), haveVideo ? "\x1b[32m" : "\x1b[90m", haveVideo ? "ok" : "-");
-        setLine(6, "%-12s %s", T(S_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL));
+        /* the DS size only where DS games are (melonDS runs one, or the DS list is open) */
+        if (g_connected[0] && (g_gameStarted ? !native : g_tab == 0))
+            setLine(6, "%-12s %s", T(S_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL));
+        else setLine(6, "%s", "");
         setLine(7, "\x1b[90m%.49s", xi);
         setLine(8, "\x1b[33m%.49s", status);
         setLine(9, "\x1b[90m%.49s", xi2);
@@ -6440,6 +6455,8 @@ int main(int argc, char** argv)
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF) : T(S_ON)); break;
                 case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : T(S_OFF)); break;
+                case MI_TOPSIZE: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPSIZE),
+                                          g_topZoom == 2 ? T(S_FULLSCREEN) : g_topZoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_TOPOFF: snprintf(label, sizeof(label), "%s", T(S_M_TOPOFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
                 case MI_GLITCH: snprintf(label, sizeof(label), "%s: %s", T(S_M_GLITCH), g_allowGlitch ? T(S_GLITCH_ALLOW) : T(S_GLITCH_NEVER)); break;
