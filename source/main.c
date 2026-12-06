@@ -2910,6 +2910,9 @@ static void serverThread(void* arg)
 
 static volatile u32 g_videoFrames = 0;    /* bumps on every received packet */
 static volatile bool g_zoom = true;   /* enlarged is the default */
+/* without a picture the bottom screen is dark; it shows the DS size for a moment when the
+   setting is chosen in the menu or changed (menu, C-stick) */
+static volatile u64 g_sizeShowUntil = 0;
 static u32 g_menuKeys = 0;            /* key presses for the game list (g_lock) */
 static int g_videoFd = -1;
 
@@ -3945,7 +3948,7 @@ static void inputThread(void* arg)
         bool capture = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen || dialog;
         /* with a 3DS game (Azahar) the C-stick belongs to the game */
         bool native = NATIVE();
-        if ((down & KEY_CSTICK_UP) && !dialog && !native) g_zoom = !g_zoom;
+        if ((down & KEY_CSTICK_UP) && !dialog && !native) { g_zoom = !g_zoom; g_sizeShowUntil = osGetTime() + 3000; }
         if ((down & KEY_CSTICK_DOWN) && !dialog && !native)
         {
             if (!g_menuOpen) { g_menuOpen = true; g_linkMenuOpen = false; g_bakOpen = false; g_clockOpen = false; g_timeOpen = false; }
@@ -4116,22 +4119,30 @@ static void fillRect(u16* fb, int x0, int y0, int w, int h, u16 c)
     }
 }
 
-static void drawBottom(bool haveVideo, bool zoom, bool touching, int tx, int ty)
+static void drawBottom(bool haveVideo, bool zoom)
 {
     u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     const u16 bg = LINK_RGB565(0x10, 0x10, 0x14);
     const u16 frame = LINK_RGB565(0x50, 0x50, 0x60);
     const u16 empty = 0;   /* no picture: black, like a 3DS whose game draws nothing yet */
 
-    /* No picture (no game, or it ended): the screen as after starting 3DS Link - never all
-       black. With the 3DS's power saving on, an all-black bottom screen made its backlight
-       dim and flicker (it adjusts to the picture), each time a game on the PC ended. */
+    /* No picture: the screen is dark then; this is only seen for a moment when the DS size
+       is chosen - the area a DS picture fills, with a frame (never all black: with the 3DS's
+       power saving on, an all-black picture made the backlight dim and flicker) */
     if (!haveVideo)
     {
-        fillRect(fb, 0, 0, 320, 240, bg);
-        fillRect(fb, LINK_DS_OFFSET_X - 2, LINK_DS_OFFSET_Y - 2, 260, 196, frame);
-        fillRect(fb, LINK_DS_OFFSET_X, LINK_DS_OFFSET_Y, 256, 192, empty);
-        if (touching) fillRect(fb, tx - 2, ty - 2, 5, 5, LINK_RGB565(0xE0, 0x60, 0x60));
+        const u16 area = LINK_RGB565(0x30, 0x30, 0x38);
+        if (zoom)
+        {
+            fillRect(fb, 0, 0, 320, 240, frame);
+            fillRect(fb, 2, 2, 316, 236, area);
+        }
+        else
+        {
+            fillRect(fb, 0, 0, 320, 240, bg);
+            fillRect(fb, LINK_DS_OFFSET_X - 2, LINK_DS_OFFSET_Y - 2, 260, 196, frame);
+            fillRect(fb, LINK_DS_OFFSET_X, LINK_DS_OFFSET_Y, 256, 192, area);
+        }
         return;
     }
 
@@ -5624,17 +5635,20 @@ int main(int argc, char** argv)
         }
 
         /* redraw when something changed; both buffers need it (double buffering) */
+        static bool lastSizeShow = false;
+        bool sizeShow = !haveVideo && osGetTime() < g_sizeShowUntil;
         if (newPicture || g_videoFrames != lastVideoFrames || zoom != lastZoom || haveVideo != lastHaveVideo ||
-            (!haveVideo && (in.keys & KEY_TOUCH)))
+            sizeShow != lastSizeShow)
             redrawBoth = 2;
         if (zoom != savedZoom) { saveConfig(); savedZoom = zoom; }
         lastVideoFrames = g_videoFrames;
         lastZoom = zoom;
+        lastSizeShow = sizeShow;
         lastHaveVideo = haveVideo;
         if (g_videoOff) redrawBoth = 2;   /* screen is dark; draw again once it is back on */
         else if (redrawBoth > 0)
         {
-            drawBottom(haveVideo, zoom, (in.keys & KEY_TOUCH) != 0, in.touch.px, in.touch.py);
+            drawBottom(haveVideo, zoom);
             redrawBoth--;
         }
 
@@ -5853,18 +5867,16 @@ int main(int argc, char** argv)
         else if (wasLidDark) setTopBacklight(true);
         wasLidDark = lidDark;
         if (!lidDark && g_topOff && (g_menuOpen || g_linkMenuOpen || g_clockOpen || g_timeOpen || askActive || localAsk != LA_NONE)) setTopBacklight(true);
-        /* no picture (no game, or it ended) for 2 s: the bottom screen dark as well - it would
-           only show the empty 3DS Link screen. Its light comes back with the next picture. */
+        /* no picture (no game, or it ended): the bottom screen dark - except for a moment when
+           the DS size is chosen. Its light comes back with the next picture. */
         {
-            static u64 noPicSince = 0;
-            u64 now = osGetTime();
-            if (haveVideo) noPicSince = 0;
-            else if (!noPicSince) noPicSince = now;
-            bool idleDark = !haveVideo && now - noPicSince > 2000;
+            bool idleDark = !haveVideo && !sizeShow;
             setBottomBacklight(!g_videoOff && !lidDark && !idleDark);
         }
 
         /* the menu: only what makes sense right now */
+        static bool cursorOnSize = false;   /* set below; one frame late is fine */
+        if (cursorOnSize && g_linkMenuOpen && osGetTime() + 500 > g_sizeShowUntil) g_sizeShowUntil = osGetTime() + 500;
         enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[16], itemCount = 0;
         bool playing = g_gameStarted && !g_launchPending;
@@ -6001,7 +6013,7 @@ int main(int argc, char** argv)
                     g_haveResumeEv |= ACTIVE_BIT;
                     break;
                 case MI_GAMES: g_linkMenuOpen = false; g_menuOpen = true; break;
-                case MI_DISPLAY: g_zoom = !g_zoom; break;
+                case MI_DISPLAY: g_zoom = !g_zoom; g_sizeShowUntil = osGetTime() + 3000; break;
                 case MI_SHOTMODE:
                     g_shotMode = (g_shotMode + 1) % LINK_SHOT_MODES;
                     saveConfig();
@@ -6449,6 +6461,7 @@ int main(int argc, char** argv)
                 }
                 default: snprintf(label, sizeof(label), "%s", T(S_M_QUIT)); break;
                 }
+                if (i == linkCursor) cursorOnSize = items[i] == MI_DISPLAY;
                 if (i == linkCursor) setLine(12 + i, "\x1b[47;30m> %-46.46s", label);
                 else setLine(12 + i, "  %-46.46s", label);
             }
