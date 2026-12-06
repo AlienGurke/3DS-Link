@@ -4930,9 +4930,17 @@ static Result sysSaveRead(u32 saveId, const char* name, u8** out, u32* size)
         if (R_SUCCEEDED(r) && (sz == 0 || sz > 8 * 1024 * 1024)) r = (Result)0xE0000001;
         u8* buf = R_SUCCEEDED(r) ? (u8*)malloc((size_t)sz) : NULL;
         if (R_SUCCEEDED(r) && !buf) r = (Result)0xE0000002;
+        /* in pieces with a short pause between: one read of the whole 800 KB held up every
+           other file access of the app (game list, saves, settings) until it was done */
         u32 got = 0;
-        if (R_SUCCEEDED(r)) r = FSFILE_Read(f, &got, 0, buf, (u32)sz);
-        if (R_SUCCEEDED(r) && got != sz) r = (Result)0xE0000003;
+        for (u64 pos = 0; R_SUCCEEDED(r) && pos < sz; pos += got)
+        {
+            u32 want = sz - pos > 0x10000 ? 0x10000 : (u32)(sz - pos);
+            got = 0;
+            r = FSFILE_Read(f, &got, pos, buf + pos, want);
+            if (R_SUCCEEDED(r) && got != want) r = (Result)0xE0000003;
+            svcSleepThread(2000000LL);
+        }
         FSFILE_Close(f);
         if (R_SUCCEEDED(r)) { *out = buf; *size = (u32)sz; }
         else free(buf);
@@ -5313,17 +5321,23 @@ static void archiveInit(void)
 static Thread g_arcThread;
 static volatile bool g_arcBusy;
 
+/* arg != NULL: only the play history (a PC asks for the newest after a game): the system data,
+   icons and steps once at the start are enough - each time they took 1-13 s, and meanwhile
+   3DS Link was slow to use after every game */
 static void archiveThread(void* arg)
 {
-    (void)arg;
+    const bool onlyHistory = arg != NULL;
     g_arcBusy = true;
     u64 t0 = osGetTime();
     int added = archiveSync();
-    archiveConsole();
+    if (!onlyHistory) archiveConsole();
     u64 t1 = osGetTime();
-    archiveSysFiles();
-    archiveIcons();
-    archiveSteps();
+    if (!onlyHistory)
+    {
+        archiveSysFiles();
+        archiveIcons();
+        archiveSteps();
+    }
     playCheckLog("archive: %d new entries, now %lld, %lu ms; system data and steps %lu ms\n", added,
                  (long long)g_arcCount, (unsigned long)(t1 - t0), (unsigned long)(osGetTime() - t1));
     g_arcLast = osGetTime();
@@ -5335,14 +5349,15 @@ static void archiveThread(void* arg)
     LightLock_Unlock(&g_lock);
 }
 
-static void archiveStart(void)
+static void archiveStart(bool onlyHistory)
 {
     g_arcBusy = true;   /* already now: a PC asking in between waits */
     snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_BUSY));
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    g_arcThread = threadCreate(archiveThread, NULL, 0x8000, prio + 2, -2, false);
-    if (!g_arcThread) archiveThread(NULL);
+    void* arg = onlyHistory ? (void*)1 : NULL;
+    g_arcThread = threadCreate(archiveThread, arg, 0x8000, prio + 2, -2, false);
+    if (!g_arcThread) archiveThread(arg);
 }
 
 /* waits until it is done (before the clock is moved, and before the app ends) */
@@ -5431,7 +5446,7 @@ int main(int argc, char** argv)
     loadPcs();
     playHistoryDump("app start");
     if (g_playLogOpen) playLogTick(false, 0);
-    archiveStart();
+    archiveStart(false);
     loadFavs();
     scanGames();
 
@@ -5821,7 +5836,7 @@ int main(int argc, char** argv)
         if (g_arcWanted && !g_arcBusy)
         {
             g_arcWanted = false;
-            if (!g_gameStarted) { archiveWait(); archiveStart(); }
+            if (!g_gameStarted) { archiveWait(); archiveStart(true); }
         }
         /* a new PC wants to exchange play time: asked as soon as nothing else is asked */
         if (g_pcAskPending && !g_askActive && g_localAsk == LA_NONE) g_localAsk = LA_NEWPC;
