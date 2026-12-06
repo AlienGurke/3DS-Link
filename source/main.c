@@ -4787,6 +4787,24 @@ static void archiveCopy(void)
     else remove(ARC("playhistory-copy.bin.tmp"));
 }
 
+/* the copy gets what was just appended to the archive (`n` entries after its first `before`).
+   Only if it does not hold exactly the archive's entries before that is it copied whole: the
+   whole copy of ~1 MB took 7-70 s on the SD card each time - and meanwhile the SD card was
+   slow for everything else (connecting, writing a save: 22 s for 512 KB) */
+static void archiveCopyAppend(s64 before, const PlayEntry* entries, s32 n)
+{
+    FILE* f = fopen(ARC("playhistory-copy.bin"), "r+b");
+    bool ok = f != NULL;
+    if (ok)
+    {
+        fseek(f, 0, SEEK_END);
+        ok = ftell(f) == 16 + (long)before * 12;
+        ok = ok && fwrite(entries, sizeof(PlayEntry), n, f) == (size_t)n;
+        if (fclose(f) != 0) ok = false;
+    }
+    if (!ok) archiveCopy();
+}
+
 /* appends what the 3DS has that the archive has not yet: finds the archive's last 32
    entries in the 3DS's log and takes everything after them. Not found (the 3DS overwrote
    them already): a gap entry, then all. Returns how many were added, -1 on failure. */
@@ -4854,22 +4872,27 @@ static int archiveSync(void)
     }
     s32 add = size - from;
     bool ok = true;
+    const s64 before = count;
+    PlayEntry gapEntry = { 0xFFFFFFFF, 0xFFFFFFFE, (ring[0].info & ~15u) | 15 };
     if (add > 0)
     {
         fseek(f, 16 + (long)count * 12, SEEK_SET);   /* over a cut-off entry, if any */
         if (gap)
         {
-            PlayEntry g = { 0xFFFFFFFF, 0xFFFFFFFE, (ring[0].info & ~15u) | 15 };
-            ok = fwrite(&g, sizeof(g), 1, f) == 1;
+            ok = fwrite(&gapEntry, sizeof(gapEntry), 1, f) == 1;
             count++;
         }
         ok = ok && fwrite(ring + from, sizeof(PlayEntry), add, f) == (size_t)add;
     }
     if (fclose(f) != 0) ok = false;
+    if (ok && add > 0)
+    {
+        if (gap) archiveCopyAppend(before, &gapEntry, 1);
+        archiveCopyAppend(before + (gap ? 1 : 0), ring + from, add);
+    }
     free(ring);
     if (!ok) return -1;
     g_arcCount = count + add;
-    if (add > 0) archiveCopy();
     return add;
 }
 
