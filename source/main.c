@@ -5578,6 +5578,18 @@ static bool readLidClosed(void)
     return open == 0;
 }
 
+/* each step of quitting, written out at once: if the 3DS crashes on the way, the last line
+   says where (sdmc:/3ds/3DS-Link/exit-log.txt, anew each time) */
+static void exitStep(const char* what)
+{
+    static bool first = true;
+    FILE* f = fopen("sdmc:/3ds/3DS-Link/exit-log.txt", first ? "w" : "a");
+    first = false;
+    if (!f) return;
+    fprintf(f, "%llu %s\n", (unsigned long long)osGetTime(), what);
+    fclose(f);
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -6899,17 +6911,29 @@ int main(int argc, char** argv)
         g_vblankTickMs = tickMs();
     }
 
+    exitStep("quit: main loop left");
+    aptSetHomeAllowed(true);   /* the system as usual again */
     playLogStopThread();
+    exitStep("play log thread ended");
     if (g_playLogOpen) playLogTick(false, 0);   /* the game counts as ended with the app */
+    exitStep("activity log noted");
     archiveWait();   /* the archive is never left half-written */
+    exitStep("archive done");
     g_running = false;
+    LightLock_Lock(&g_acceptLock);   /* (not while a server thread is in accept) */
     close(g_listenFd);
+    g_listenFd = -1;
+    LightLock_Unlock(&g_acceptLock);
     threadJoin(inp, U64_MAX);
     threadJoin(vid, U64_MAX);
     threadJoin(vrx, U64_MAX);
+    exitStep("input and video threads ended");
     /* a blocking send could still be waiting for the PC: give it 2 s, then
        socExit() below tears the sockets down anyway */
-    for (int i = 0; i < SERVER_SLOTS; i++) threadJoin(srvs[i], 2000000000LL);
+    bool srvEnded = true;
+    for (int i = 0; i < SERVER_SLOTS; i++)
+        if (R_FAILED(threadJoin(srvs[i], 2000000000LL))) srvEnded = false;
+    exitStep(srvEnded ? "server threads ended" : "server threads: one still running after 2 s");
     threadFree(inp);
     threadFree(vid);
     threadFree(vrx);
@@ -6917,11 +6941,14 @@ int main(int argc, char** argv)
     close(g_udpFd);
     close(g_videoFd);
     socExit();
+    exitStep("sockets closed");
     if (g_mvdReady) mvdstdExit();
     irrstExit();
+    exitStep("services closed");
     setTopBacklight(true);
     setBottomBacklight(true);
     aptUnhook(&hookCookie);
     gfxExit();
+    exitStep("done - back to the system");
     return 0;
 }
