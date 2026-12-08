@@ -5624,6 +5624,24 @@ static bool readLidClosed(void)
     return open == 0;
 }
 
+/* battery, WiFi and the lid in a thread of their own: the power service (ptm) also keeps the
+   Activity Log, and while the archive or a play note had it busy, asking for the battery in
+   the main loop froze the app for seconds (the top screen stood still at the start) */
+static void stateThread(void* arg)
+{
+    (void)arg;
+    u64 lastBattery = 0;
+    while (g_running)
+    {
+        u64 now = osGetTime();
+        bool bat = lastBattery == 0 || now - lastBattery >= 30000;
+        if (bat) lastBattery = now;
+        readConsoleState(bat);
+        if (g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
+        for (int i = 0; i < 5 && g_running; i++) svcSleepThread(100000000LL);
+    }
+}
+
 /* each step of quitting, written out at once: if the 3DS crashes on the way, the last line
    says where (sdmc:/3ds/3DS-Link/exit-log.txt, anew each time) */
 static void exitStep(const char* what)
@@ -5717,6 +5735,7 @@ int main(int argc, char** argv)
     Thread srvs[SERVER_SLOTS];
     for (int i = 0; i < SERVER_SLOTS; i++)
         srvs[i] = threadCreate(serverThread, (void*)(intptr_t)i, 0x4000, prio + 1, -2, false);
+    Thread stateThr = threadCreate(stateThread, NULL, 0x2000, prio + 2, -2, false);
     /* the archive once the app listens: the SD card free for the game list until then */
     archiveStart(false);
 
@@ -6136,10 +6155,8 @@ int main(int argc, char** argv)
             u64 now = osGetTime();
             if (now - lastStateRead >= 500)
             {
-                bool bat = lastBatteryRead == 0 || now - lastBatteryRead >= 30000;
-                if (bat) lastBatteryRead = now;
                 lastStateRead = now;
-                readConsoleState(bat);
+                if (!stateThr) readConsoleState(now - lastBatteryRead >= 30000 && (lastBatteryRead = now));
                 if (!sleepApplied || keepAwakeApplied != g_keepAwake)
                 {
                     /* melonDS setting: closed = sleep (it pauses the game) or stay awake */
@@ -6147,7 +6164,7 @@ int main(int argc, char** argv)
                     keepAwakeApplied = g_keepAwake;
                     sleepApplied = true;
                 }
-                if (g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
+                if (!stateThr && g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
             }
         }
         bool lidDark = g_keepAwake && g_lidClosed;   /* closed, game runs on: screens off */
@@ -6622,10 +6639,9 @@ int main(int argc, char** argv)
         {
             char st[2][40];
             for (int i = 0; i < 2; i++)
-                snprintf(st[i], sizeof(st[i]), "%s%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
+                snprintf(st[i], sizeof(st[i]), "%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
                          g_connected[i] ? T(S_CONNECTED) : T(S_WAITING),
-                         g_connected[i] && CI(g_client) == i && g_connected[1 - i] ? "*" : "",
-                         g_connected[i] ? "" : (const char[]){ ' ', spin, 0 });
+                         g_connected[i] && CI(g_client) == i && g_connected[1 - i] ? "*" : "");
             setLine(4, "%-12s %s\x1b[0m   Azahar: %s", "melonDS:", st[0], st[1]);
         }
         setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
@@ -6983,6 +6999,7 @@ int main(int argc, char** argv)
     threadJoin(inp, U64_MAX);
     threadJoin(vid, U64_MAX);
     threadJoin(vrx, U64_MAX);
+    if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
     exitStep("input and video threads ended");
     /* a blocking send could still be waiting for the PC: give it 2 s, then
        socExit() below tears the sockets down anyway */
