@@ -6,7 +6,7 @@
     access to files on the SD card (saves, ROMs).
 
     C-Stick up: switch between original size (1:1) and zoom (full screen).
-    Hold SELECT + START for about one second to quit.
+    HOME: the 3DS Link menu (HOME again: the HOME Menu).
 */
 
 #include <3ds.h>
@@ -123,7 +123,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
-    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH,
+    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH,
     S_COUNT
 };
 
@@ -132,13 +132,13 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "3DS Link", "IP address:", "connected", "waiting...", "Controls:", "active", "Picture:",
         "DS size:", "Enlarged", "Original (1:1)", "Pick a game", "No .nds files found.",
         "A start  X fav  Y reload  L/R tab", "A start  X fav  Y reload  L/R tab  B back", "Running:",
-        "SELECT+START: menu   L+R+SELECT+START hold: quit", "C-stick: down = games, up = display",
+        "HOME: 3DS Link menu (HOME again: HOME Menu)", "C-stick: down = games, up = display",
         "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "Bottom DS size",
         "Top screen light off", "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
-        "A select   B close", "Starting game - waiting for melonDS...", "Screenshot requested",
+        "A select   B close   HOME: HOME Menu", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
         "A / B to choose", "PC = copied to the PC", "WiFi", "data", "Waiting:", "English",
-        "Bottom screen picture", "on", "off (touch still works)", "End the game on the PC",
+        "Bottom screen picture", "on", "off", "End the game on the PC",
         "Still running in melonDS:", "Continue playing", "Game list",
         "Progress since the last in-game save will be lost.", "Start", "Back",
         "End the game in melonDS?", "End the game", "Quit 3DS Link?",
@@ -173,20 +173,20 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
-        "smooth",
+        "smooth", "Pause the game in this menu", "off (touch still works)",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
         "DS-Größe:", "Vergrößert", "Original (1:1)", "Spiel wählen", "Keine .nds-Dateien gefunden.",
         "A Start  X Favorit  Y neu  L/R Tab", "A Start  X Favorit  Y neu  L/R Tab  B zurück", "Läuft:",
-        "SELECT+START: Menü   L+R+SELECT+START halten: Ende", "C-Stick: runter = Spiele, hoch = Anzeige",
+        "HOME: 3DS-Link-Menü (noch mal HOME: HOME-Menü)", "C-Stick: runter = Spiele, hoch = Anzeige",
         "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe unten",
         "Beleuchtung oben aus", "Screenshot machen (wird am PC gespeichert)", "Sprache",
-        "Zurück zum Spiel", "App beenden", "A auswählen   B schließen",
+        "Zurück zum Spiel", "App beenden", "A auswählen   B schließen   HOME: HOME-Menü",
         "Starte Spiel - warte auf melonDS...", "Screenshot angefordert", "melonDS ist nicht verbunden",
         "WLAN konnte nicht gestartet werden.", "Ist WLAN an? START zum Beenden.", "Mit A / B wählen",
         "PC = schon auf dem PC", "WLAN", "Daten", "Wartet:", "Deutsch",
-        "Bild unten", "an", "aus (Touch geht weiter)", "Spiel am PC beenden",
+        "Bild unten", "an", "aus", "Spiel am PC beenden",
         "In melonDS läuft noch:", "Weiterspielen", "Spieleliste",
         "Fortschritt seit dem letzten Speichern im Spiel geht verloren.", "Starten", "Zurück",
         "Spiel in melonDS beenden?", "Spiel beenden", "3DS Link beenden?",
@@ -221,7 +221,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
-        "ruhig",
+        "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -253,7 +253,7 @@ static const char* const g_strKeys[] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
-    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth",
+    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -374,8 +374,8 @@ static void setStatusText(const char* s)
 }
 
 /* user interface state (main thread draws, input thread routes keys) */
-static volatile bool g_linkMenuOpen = false;   /* SELECT+START menu */
-static volatile bool g_menuToggle = false;     /* SELECT+START tapped (input -> main) */
+static volatile bool g_linkMenuOpen = false;   /* the 3DS Link menu (HOME) */
+static volatile bool g_menuToggle = false;     /* HOME pressed (open the 3DS Link menu) */
 static volatile bool g_topOff = false;         /* top screen backlight off */
 
 /* a question from melonDS (LINK_CMD_ASK), answered with A or B */
@@ -2934,6 +2934,7 @@ static volatile bool g_zoom = true;   /* enlarged is the default */
 static volatile int g_topZoom = 1;
 /* sound while the PC fast forwards (ZL+ZR, melonDS also ZR); off: muted meanwhile */
 static volatile bool g_ffSound = true;
+static volatile bool g_menuPause = true;   /* the game pauses on the PC while the menu is open */
 /* without a picture the bottom screen is dark; it shows the DS size only while the menu's
    cursor is on that setting */
 static volatile bool g_sizeShow = false;
@@ -3882,7 +3883,6 @@ typedef struct
     touchPosition touch;
     bool dsTouch;
     u16 dsX, dsY;
-    bool quit;
     bool haveUdpPeer;
 } InputState;
 
@@ -3920,8 +3920,6 @@ static void inputThread(void* arg)
     struct sockaddr_in peer;
     bool havePeer = false;
     u32 packetId = 0;
-    int quitHold = 0;
-    bool comboSeen = false, quitSeen = false;
     bool cstickUpWas = false;
     u32 prevHeld = 0;
     int heloCheck = 0;
@@ -3950,19 +3948,7 @@ static void inputThread(void* arg)
         hidScanInput();
         u32 held = hidKeysHeld();
 
-        /* SELECT + START: 3DS Link menu (on release).
-           L + R + SELECT + START held ~1 s: quit - hard to do by accident */
-        bool combo = (held & KEY_SELECT) && (held & KEY_START);
-        bool quitCombo = combo && (held & KEY_L) && (held & KEY_R);
-        if (combo) comboSeen = true;
-        if (quitCombo) { quitHold++; quitSeen = true; }
-        else quitHold = 0;
-        if (!(held & (KEY_SELECT | KEY_START)))
-        {
-            if (comboSeen && !quitSeen) g_menuToggle = true;
-            comboSeen = false;
-            quitSeen = false;
-        }
+        /* the 3DS Link menu opens with HOME (main loop): no button of the game is needed */
 
         /* C-stick up toggles zoom */
         (void)cstickUpWas;
@@ -4015,7 +4001,6 @@ static void inputThread(void* arg)
             swallow &= held;
             gameKeys &= ~swallow;
         }
-        if (combo) gameKeys &= ~(KEY_SELECT | KEY_START | (quitCombo ? (KEY_L | KEY_R) : 0));
 
         /* HELO from the PC (keep-alive, once a second): checking every 50 ms
            is plenty and keeps the socket service free for the transfers */
@@ -4065,6 +4050,12 @@ static void inputThread(void* arg)
         hidTouchRead(&touch);
         hidCircleRead(&cpad);
         irrstCstickRead(&cstick);
+        if (capture)
+        {
+            /* the sticks do not move anything in the game either (Circle Pad: the lists) */
+            cpad.dx = cpad.dy = 0;
+            cstick.dx = cstick.dy = 0;
+        }
 
         u16 dsX = 0, dsY = 0;
         bool dsTouch = !native && (gameKeys & KEY_TOUCH) && mapTouch(touch.px, touch.py, g_zoom, &dsX, &dsY);
@@ -4095,7 +4086,8 @@ static void inputThread(void* arg)
             p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0) |
                       (g_topWant ? LINK_INPUT_TOP : 0) | (g_videoOff ? LINK_INPUT_NOBOTTOM : 0) |
                       ((u32)g_topZoom << LINK_INPUT_TOPSIZE_SHIFT) |
-                      (fastFwd ? LINK_INPUT_FASTFWD : 0) | (g_ffSound ? 0 : LINK_INPUT_FFMUTE);
+                      (fastFwd ? LINK_INPUT_FASTFWD : 0) | (g_ffSound ? 0 : LINK_INPUT_FFMUTE) |
+                      (capture && g_menuPause && g_gameStarted ? LINK_INPUT_MENU : 0);
             p.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
                        (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
                        LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
@@ -4150,7 +4142,6 @@ static void inputThread(void* arg)
         g_input.dsTouch = dsTouch;
         g_input.dsX = dsX;
         g_input.dsY = dsY;
-        g_input.quit = quitHold > 1000;   /* 1000 x 1 ms */
         g_input.haveUdpPeer = havePeer;
         LightLock_Unlock(&g_lock);
 
@@ -4379,6 +4370,7 @@ static void loadConfig(void)
         char dir[128];
         if (sscanf(line, "zoom=%d", &v) == 1) g_zoom = v != 0;
         if (sscanf(line, "ffsound=%d", &v) == 1) g_ffSound = v != 0;
+        else if (sscanf(line, "menupause=%d", &v) == 1) g_menuPause = v != 0;
         if (sscanf(line, "topzoom=%d", &v) == 1) g_topZoom = v < 0 ? 0 : v > 2 ? 2 : v;
         else if (sscanf(line, "videooff=%d", &v) == 1) g_videoOff = v != 0;
         else if (sscanf(line, "shotmode=%d", &v) == 1) g_shotMode = v >= 0 && v < LINK_SHOT_MODES ? v : 0;
@@ -4443,6 +4435,7 @@ static void saveConfigLocked(void)
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
     fprintf(f, "topzoom=%d\n", g_topZoom);
     fprintf(f, "ffsound=%d\n", g_ffSound ? 1 : 0);
+    fprintf(f, "menupause=%d\n", g_menuPause ? 1 : 0);
     fprintf(f, "videooff=%d\n", g_videoOff ? 1 : 0);
     fprintf(f, "shotmode=%d\n", g_shotMode);
     fprintf(f, "statusbar=%d\n", g_statusBar ? 1 : 0);
@@ -5585,6 +5578,8 @@ int main(int argc, char** argv)
     LightLock_Init(&g_acceptLock);
     static aptHookCookie hookCookie;
     aptHook(&hookCookie, aptHookFunc, NULL);
+    /* HOME opens the 3DS Link menu (games never see it); HOME in the menu: the HOME Menu */
+    aptSetHomeAllowed(false);
     moveOldFiles();
     loadConfig();
     setVideoGeometry(g_client);
@@ -5671,7 +5666,6 @@ int main(int argc, char** argv)
         LightLock_Lock(&g_lock);
         in = g_input;
         LightLock_Unlock(&g_lock);
-        if (in.quit) break;
 
         if (g_clientChanged)
         {
@@ -5977,13 +5971,6 @@ int main(int argc, char** argv)
         /* a save that never got swapped in (connection lost) does not block quitting forever */
         if (g_saveWriting && osGetTime() - g_saveWriteTime > 15000) g_saveWriting = false;
 
-        if (in.quit && g_localAsk != LA_QUIT)
-        {
-            /* L+R+SELECT+START held: quit at once, unless a save is on its way */
-            if (!g_saveWriting) break;
-            g_localAsk = LA_QUIT;
-            g_linkMenuOpen = false;
-        }
 
         /* a PC wants this console's newest play time: the archive once more (not while a game
            runs - the PC asks again later) */
@@ -5996,9 +5983,18 @@ int main(int argc, char** argv)
         if (g_pcAskPending && !g_askActive && g_localAsk == LA_NONE) g_localAsk = LA_NEWPC;
         bool askActive = g_askActive;
         int localAsk = askActive ? LA_NONE : g_localAsk;
+        if (aptCheckHomePressRejected())
+        {
+            /* HOME: the 3DS Link menu; in it (or in one of its pages or a question): the
+               HOME Menu of the 3DS */
+            if (g_linkMenuOpen || g_clockOpen || g_timeOpen || g_bakOpen || askActive || localAsk != LA_NONE)
+                aptJumpToHomeMenu();
+            else
+                g_menuToggle = true;
+        }
         if (g_menuToggle)
         {
-            /* SELECT + START tapped: open/close the 3DS Link menu */
+            /* HOME pressed: open the 3DS Link menu */
             g_menuToggle = false;
             if (!askActive && localAsk == LA_NONE)
             {
@@ -6091,7 +6087,7 @@ int main(int argc, char** argv)
         }
 
         /* the menu: only what makes sense right now */
-        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
+        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[32], itemCount = 0;   /* (every MI_* at most once) */
         bool playing = g_gameStarted && !g_launchPending;
         /* game */
@@ -6132,6 +6128,7 @@ int main(int argc, char** argv)
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         items[itemCount++] = MI_FFSOUND;
+        items[itemCount++] = MI_MENUPAUSE;
         /* the rest */
         if (!g_gameStarted) items[itemCount++] = MI_CLOCK;   /* restarts the 3DS: not while playing */
         items[itemCount++] = MI_PLAYLOG;
@@ -6238,6 +6235,7 @@ int main(int argc, char** argv)
                 case MI_DISPLAY: g_zoom = !g_zoom; break;
                 case MI_TOPSIZE: g_topZoom = (g_topZoom + 1) % 3; saveConfig(); break;
                 case MI_FFSOUND: g_ffSound = !g_ffSound; saveConfig(); break;
+                case MI_MENUPAUSE: g_menuPause = !g_menuPause; saveConfig(); break;
                 case MI_SHOTMODE:
                     g_shotMode = (g_shotMode + 1) % LINK_SHOT_MODES;
                     saveConfig();
@@ -6676,12 +6674,13 @@ int main(int argc, char** argv)
                                g_shotMode == LINK_SHOT_SEPARATE ? S_SHOT_SEPARATE : S_SHOT_BOTH));
                     break;
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
-                case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF) : T(S_ON)); break;
+                case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF_TOUCH) : T(S_ON)); break;
                 case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : T(S_OFF)); break;
                 case MI_TOPSIZE: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPSIZE),
                                           g_topZoom == 2 ? T(S_FULLSCREEN) : g_topZoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_TOPOFF: snprintf(label, sizeof(label), "%s", T(S_M_TOPOFF)); break;
                 case MI_FFSOUND: snprintf(label, sizeof(label), "%s: %s", T(S_M_FFSOUND), g_ffSound ? T(S_ON) : T(S_OFF)); break;
+                case MI_MENUPAUSE: snprintf(label, sizeof(label), "%s: %s", T(S_M_MENUPAUSE), g_menuPause ? T(S_ON) : T(S_OFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
                 case MI_GLITCH: snprintf(label, sizeof(label), "%s: %s", T(S_M_GLITCH), g_allowGlitch ? T(S_GLITCH_ALLOW) : T(S_GLITCH_NEVER)); break;
                 case MI_PACE: snprintf(label, sizeof(label), "%s: %s", T(S_M_PACE), g_smoothPic ? T(S_PACE_SMOOTH) : g_fastPic ? T(S_PACE_FAST) : T(S_PACE_EVEN)); break;
