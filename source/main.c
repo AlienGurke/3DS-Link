@@ -1356,14 +1356,13 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
     u64 sent = 0, wire = 0;
     int i = 0;
     u64 t0 = osGetTime();
-    u64 waitTicks = 0, blocks = 0, waitTotal = 0, tick0 = svcGetSystemTick();
+    u64 blocks = 0, waitTotal = 0, tick0 = svcGetSystemTick();
     while (sent < length && ok && g_running)
     {
         if (g_streamState[i] == 0)
         {
             u64 w0 = svcGetSystemTick();
             svcSleepThread(200000);
-            waitTicks += svcGetSystemTick() - w0;
             waitTotal += svcGetSystemTick() - w0;
             continue;
         }
@@ -1395,7 +1394,6 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
             double wifiBps = ms ? wire * 1000.0 / ms : 0;
             double lz4Bps = g_statPackTicks ? g_statPackBytes / (g_statPackTicks / (double)SYSCLOCK_ARM11) : 1e12;
             if (wifiBps > 0 && g_statPackBytes > 4 * STREAM_CHUNK && lz4Bps < 3 * wifiBps) g_streamCompress = false;
-            waitTicks = 0;
         }
         u64 secs1000 = osGetTime() - t0;
         if (secs1000 > 0 && blocks % 4 == 0)
@@ -2330,8 +2328,10 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 de.isDir = (entries[i].attributes & FS_ATTRIBUTE_DIRECTORY) ? 1 : 0;
                 de.nameLen = (u8)nameLen;
                 u64 hash = 0;
-                if (h->cmd == LINK_CMD_ARCLISTHASH && !de.isDir && !hashArcFile(arch, name, &de.size, &hash))
+                u64 hsize = de.size;   /* (not the packed member itself: it may be unaligned) */
+                if (h->cmd == LINK_CMD_ARCLISTHASH && !de.isDir && !hashArcFile(arch, name, &hsize, &hash))
                 { st = LINK_ERR_IO; break; }
+                de.size = hsize;
                 size_t extra = h->cmd == LINK_CMD_ARCLISTHASH ? 8 : 0;
                 if (used + sizeof(de) + nameLen + extra > LINK_MAX_PAYLOAD) { st = LINK_ERR_IO; break; }
                 memcpy(g_outbuf + used, &de, sizeof(de));
@@ -2378,10 +2378,12 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         LinkFormatInfo fi;
         memset(&fi, 0, sizeof(fi));
         bool dup = false;
-        if (R_FAILED(FSUSER_GetFormatInfo(&fi.totalSize, &fi.directories, &fi.files, &dup,
+        u32 fTotal = 0, fDirs = 0, fFiles = 0;   /* (packed members may be unaligned) */
+        if (R_FAILED(FSUSER_GetFormatInfo(&fTotal, &fDirs, &fFiles, &dup,
                                           (FS_ArchiveID)req.archive,
                                           (FS_Path){ PATH_BINARY, sizeof(lowpath), lowpath })))
             return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
+        fi.totalSize = fTotal; fi.directories = fDirs; fi.files = fFiles;
         fi.duplicateData = dup ? 1 : 0;
         return sendResponse(fd, h, LINK_OK, &fi, sizeof(fi));
     }
@@ -4076,7 +4078,12 @@ static void inputThread(void* arg)
             /* ZL + ZR together: the PC fast forwards (Azahar's turbo, melonDS's fast forward)
                while they are held - the game gets neither of them meanwhile */
             const bool fastFwd = (gameKeys & KEY_ZL) && (gameKeys & KEY_ZR);
-            if (fastFwd) p.keys &= ~(u32)(KEY_ZL | KEY_ZR);
+            /* until both are let go: letting go of one first does not hand the other to the
+               game (melonDS: ZL alone swaps the screens) */
+            static bool ffHeld = false;
+            if (fastFwd) ffHeld = true;
+            else if (!(gameKeys & (KEY_ZL | KEY_ZR))) ffHeld = false;
+            if (ffHeld) p.keys &= ~(u32)(KEY_ZL | KEY_ZR);
             p.cpadX = cpad.dx;
             p.cpadY = cpad.dy;
             p.touchX = touch.px;
@@ -4362,6 +4369,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
 static void loadConfig(void)
 {
     FILE* f = fopen(CONFIG_PATH, "r");
+    if (!f) f = fopen(CONFIG_PATH ".new", "r");   /* the app stopped between the two steps below */
     if (!f) return;
     char line[320];
     while (fgets(line, sizeof(line), f))
@@ -4426,9 +4434,11 @@ static void saveConfigNow(void)
     LightLock_Unlock(&lock);
 }
 
+/* written as a new file first: if the app stops while writing, the old settings (and the
+   time jump in them) are still there */
 static void saveConfigLocked(void)
 {
-    FILE* f = fopen(CONFIG_PATH, "w");
+    FILE* f = fopen(CONFIG_PATH ".new", "w");
     if (!f) return;
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
     fprintf(f, "topzoom=%d\n", g_topZoom);
@@ -4451,7 +4461,11 @@ static void saveConfigLocked(void)
     fprintf(f, "client=%d\n", (int)g_client);
     fprintf(f, "romdir=%s\n", g_romDir);
     if (g_lastGame[0]) fprintf(f, "last=%s\n", g_lastGame);
-    fclose(f);
+    bool ok = fflush(f) == 0 && !ferror(f);
+    ok = fclose(f) == 0 && ok;
+    if (!ok) { remove(CONFIG_PATH ".new"); return; }
+    remove(CONFIG_PATH);   /* (rename does not replace a file on the SD card) */
+    rename(CONFIG_PATH ".new", CONFIG_PATH);
 }
 
 /* ------------------------------------------------------------------ */
@@ -5333,7 +5347,7 @@ static int archiveSteps(void)
     Handle h;
     if (R_FAILED(srvGetServiceHandle(&h, "ptm:u"))) { free(out); playCheckLog("steps: no ptm:u\n"); return -1; }
     static u16 v[24 * 30];
-    u32 chunk = 30, asked = 0, nonzero = 0;
+    u32 chunk = 30, asked = 0;
     Result r = 0;
     u32 d = from;
     while (d < days)
@@ -5352,7 +5366,6 @@ static int archiveSteps(void)
             memcpy(rec, &t, 8);
             memcpy(rec + 8, &hours, 4);
             memcpy(rec + 12, v + k * 24, 48);
-            for (int i = 0; i < 24; i++) nonzero += v[k * 24 + i] != 0;
         }
         d += n;
     }
