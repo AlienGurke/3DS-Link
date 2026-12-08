@@ -1070,6 +1070,52 @@ static int findLib(const char* path)
 }
 
 /* a new list from Azahar: lines "title id (hex) TAB path TAB name" */
+/* the titles installed here (SD card, game card), asked for by the server thread when a list
+   comes: the title service can take seconds while the system is busy, and in the main loop
+   the app stood still meanwhile */
+static u64 g_instIds[1024];
+static int g_instCount = -1;   /* -1: not known (yet) */
+static volatile u32 g_instGen = 0;   /* counts the answers: the main loop marks the list anew */
+
+static void readInstalled(void)
+{
+    static u64 ids[1024];
+    int n = 0;
+    bool ok = false;
+    if (R_SUCCEEDED(amInit()))
+    {
+        const FS_MediaType media[2] = { MEDIATYPE_SD, MEDIATYPE_GAME_CARD };
+        for (int m = 0; m < 2; m++)
+        {
+            u32 count = 0, read = 0;
+            if (R_FAILED(AM_GetTitleCount(media[m], &count))) continue;
+            ok = true;
+            if (count > (u32)(1024 - n)) count = (u32)(1024 - n);
+            if (count && R_FAILED(AM_GetTitleList(&read, media[m], count, ids + n))) read = 0;
+            n += (int)read;
+        }
+        amExit();
+    }
+    LightLock_Lock(&g_lock);
+    memcpy(g_instIds, ids, sizeof(u64) * (size_t)n);
+    g_instCount = ok ? n : -1;
+    g_instGen++;
+    LightLock_Unlock(&g_lock);
+}
+
+/* the "3DS" marks of the list, from what is known to be installed */
+static void markInstalled(void)
+{
+    LightLock_Lock(&g_lock);
+    for (int i = 0; i < g_libCount; i++)
+    {
+        g_lib[i].on3ds = false;
+        for (int j = 0; j < g_instCount; j++)
+            if (g_lib[i].tid == g_instIds[j]) { g_lib[i].on3ds = true; break; }
+    }
+    LightLock_Unlock(&g_lock);
+}
+
 static void takeLibrary(char* text)
 {
     free(g_libBuf);
@@ -1092,23 +1138,9 @@ static void takeLibrary(char* text)
         }
         p = nl ? nl + 1 : NULL;
     }
-    /* which of them are installed here (their save can come from this 3DS) */
-    if (g_libCount && R_SUCCEEDED(amInit()))
-    {
-        const FS_MediaType media[2] = { MEDIATYPE_SD, MEDIATYPE_GAME_CARD };
-        static u64 ids[1024];
-        for (int m = 0; m < 2; m++)
-        {
-            u32 count = 0, read = 0;
-            if (R_FAILED(AM_GetTitleCount(media[m], &count))) continue;
-            if (count > 1024) count = 1024;
-            if (count && R_FAILED(AM_GetTitleList(&read, media[m], count, ids))) read = 0;
-            for (u32 j = 0; j < read; j++)
-                for (int i = 0; i < g_libCount; i++)
-                    if (g_lib[i].tid == ids[j]) g_lib[i].on3ds = true;
-        }
-        amExit();
-    }
+    /* which of them are installed here (their save can come from this 3DS) - known from
+       the server thread (readInstalled) */
+    markInstalled();
     qsort(g_lib, g_libCount, sizeof(LibGame), cmpLib);
 }
 
@@ -2507,7 +2539,9 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         free(g_libPending);
         g_libPending = buf;
         LightLock_Unlock(&g_lock);
-        return sendResponse(fd, h, LINK_OK, NULL, 0);
+        bool ok = sendResponse(fd, h, LINK_OK, NULL, 0);
+        readInstalled();   /* here, not in the main loop; the list shows meanwhile */
+        return ok;
     }
 
     case LINK_CMD_GAMELIST:
@@ -3909,6 +3943,15 @@ static bool mapTouch(u16 px, u16 py, bool zoom, u16* dx, u16* dy)
     return true;
 }
 
+/* the main loop standing still: it says where it is (g_mainStage) and when it last went
+   round (g_mainBeat); the input thread notes a stand still, the main loop writes it to
+   activity-check.txt afterwards */
+static volatile u64 g_mainBeat = 0;
+static const char* volatile g_mainStage = "start";
+static const char* volatile g_stallStage = NULL;
+static volatile u64 g_stallFrom = 0;
+#define STAGE(s) (g_mainStage = (s))
+
 static void inputThread(void* arg)
 {
     (void)arg;
@@ -3948,6 +3991,10 @@ static void inputThread(void* arg)
 
         hidScanInput();
         u32 held = hidKeysHeld();
+        {
+            u64 beat = g_mainBeat;
+            if (beat && !g_stallStage && osGetTime() - beat > 500) { g_stallFrom = beat; g_stallStage = g_mainStage; }
+        }
 
         /* the 3DS Link menu opens with HOME (main loop): no button of the game is needed */
 
@@ -5755,8 +5802,15 @@ int main(int argc, char** argv)
     const int LIST_ROWS = 14;
     int redrawBoth = 2;
 
-    while (aptMainLoop() && g_running)
+    while ((STAGE("aptMainLoop (HOME, sleep)"), aptMainLoop()) && g_running)
     {
+        g_mainBeat = osGetTime();
+        STAGE("loop");
+        if (g_stallStage)
+        {
+            playCheckLog("main loop stood still %lu ms at: %s\n", (unsigned long)(osGetTime() - g_stallFrom), g_stallStage);
+            g_stallStage = NULL;
+        }
         InputState in;
         LightLock_Lock(&g_lock);
         in = g_input;
@@ -5781,8 +5835,14 @@ int main(int argc, char** argv)
         }
         bool native = NATIVE();
 
-        /* a new game list from Azahar */
+        /* a new game list from Azahar; the titles installed here known anew */
         {
+            static u32 instSeen = 0;
+            if (instSeen != g_instGen)
+            {
+                instSeen = g_instGen;
+                markInstalled();
+            }
             LightLock_Lock(&g_lock);
             char* lib = g_libPending;
             g_libPending = NULL;
@@ -5791,6 +5851,7 @@ int main(int argc, char** argv)
             {
                 char keep[LINK_MAX_PATH] = "";
                 if (menuCursor >= 0 && g_tab == 1 && menuCursor < g_libCount) snprintf(keep, sizeof(keep), "%s", g_lib[menuCursor].path);
+                STAGE("game list from Azahar");
                 takeLibrary(lib);
                 int i = keep[0] ? findLib(keep) : -1;
                 if (g_tab == 1) menuCursor = i >= 0 ? i : (menuCursor < g_libCount ? menuCursor : 0);
@@ -5947,6 +6008,7 @@ int main(int argc, char** argv)
         if (g_videoOff) redrawBoth = 2;   /* screen is dark; draw again once it is back on */
         else if (redrawBoth > 0)
         {
+            STAGE("bottom screen");
             drawBottom(haveVideo, zoom, sizeShow);
             redrawBoth--;
         }
@@ -6078,6 +6140,7 @@ int main(int argc, char** argv)
         if (g_pcAskPending && !g_askActive && g_localAsk == LA_NONE) g_localAsk = LA_NEWPC;
         bool askActive = g_askActive;
         int localAsk = askActive ? LA_NONE : g_localAsk;
+        STAGE("menus");
         if (aptCheckHomePressRejected())
         {
             /* HOME: the 3DS Link menu; in it (or in one of its pages or a question): the
@@ -6167,6 +6230,7 @@ int main(int argc, char** argv)
                 if (!stateThr && g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
             }
         }
+        STAGE("screen lights");
         bool lidDark = g_keepAwake && g_lidClosed;   /* closed, game runs on: screens off */
         if (lidDark) setTopBacklight(false);
         else if (wasLidDark) setTopBacklight(true);
@@ -6573,6 +6637,7 @@ int main(int argc, char** argv)
             else if ((mk & KEY_B) && g_gameStarted) { g_menuOpen = false; g_haveResumeEv |= ACTIVE_BIT; }
         }
 
+        STAGE("top screen text");
         /* ---------------- top screen ---------------- */
         char status[128], game[128], xi[64], xi2[64];
         LightLock_Lock(&g_lock);
@@ -6976,6 +7041,7 @@ int main(int argc, char** argv)
         setLine(29, "\x1b[90m%s", isNew3DS && !native ? T(S_HINT_CSTICK) : "");
         setLine(30, "\x1b[90m%s", g_connected[0] || g_connected[1] ? "" : T(S_HINT_CONNECT));
 
+        STAGE("swap, vblank");
         gfxFlushBuffers();
         gfxSwapBuffers();
         gspWaitForVBlank();
