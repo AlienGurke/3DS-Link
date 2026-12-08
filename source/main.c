@@ -5481,6 +5481,30 @@ static volatile bool g_arcBusy;
 /* arg != NULL: only the play history (a PC asks for the newest after a game): the system data,
    icons and steps once at the start are enough - each time they took 1-13 s, and meanwhile
    3DS Link was slow to use after every game */
+static volatile bool g_arcHurry = false;   /* the app ends: no waiting, no system data */
+
+/* the system data, icons and steps (8-18 s, a lot of reading on the SD card and NAND): at
+   most every 6 hours, and only once an emulator has had its list (they slowed down the start
+   up to the game list) */
+static bool archiveFullDue(void)
+{
+    FILE* f = fopen(ARC("full-scan.txt"), "r");
+    if (!f) return true;
+    unsigned long long last = 0;
+    bool ok = fscanf(f, "%llu", &last) == 1;
+    fclose(f);
+    u64 now = osGetTime();
+    return !ok || now < last || now - last > 6ULL * 3600 * 1000;
+}
+
+static void archiveFullDone(void)
+{
+    FILE* f = fopen(ARC("full-scan.txt"), "w");
+    if (!f) return;
+    fprintf(f, "%llu\n", (unsigned long long)osGetTime());
+    fclose(f);
+}
+
 static void archiveThread(void* arg)
 {
     const bool onlyHistory = arg != NULL;
@@ -5492,21 +5516,41 @@ static void archiveThread(void* arg)
     int added = archiveSync();
     if (!onlyHistory) archiveConsole();
     u64 t1 = osGetTime();
-    if (!onlyHistory)
-    {
-        archiveSysFiles();
-        archiveIcons();
-        archiveSteps();
-    }
-    playCheckLog("archive: %d new entries, now %lld, %lu ms; system data and steps %lu ms\n", added,
-                 (long long)g_arcCount, (unsigned long)(t1 - t0), (unsigned long)(osGetTime() - t1));
-    g_arcLast = osGetTime();
+    /* the entries are what counts: said now, the system data goes on quietly */
     LightLock_Lock(&g_lock);
     if (added > 0) snprintf(g_statusText, sizeof(g_statusText), T(S_ARC_OK), added);
     else if (added < 0) snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_FAIL));
     else snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_SAME));
-    g_arcBusy = false;
     LightLock_Unlock(&g_lock);
+    if (!onlyHistory && archiveFullDue())
+    {
+        /* first the start: an emulator connected for 3 s (it has sent its list), at most 15 s */
+        u64 since = 0;
+        for (int i = 0; i < 150 && !g_arcHurry && g_running; i++)
+        {
+            if (g_connected[0] || g_connected[1]) { if (!since) since = osGetTime(); }
+            else since = 0;
+            if (since && osGetTime() - since > 3000) break;
+            svcSleepThread(100000000LL);
+        }
+        t1 = osGetTime();
+        if (!g_arcHurry && g_running)
+        {
+            u64 a = osGetTime();
+            archiveSysFiles();
+            u64 b = osGetTime();
+            archiveIcons();
+            u64 c = osGetTime();
+            archiveSteps();
+            archiveFullDone();
+            playCheckLog("archive: system data %lu ms, icons %lu ms, steps %lu ms\n", (unsigned long)(b - a),
+                         (unsigned long)(c - b), (unsigned long)(osGetTime() - c));
+        }
+    }
+    playCheckLog("archive: %d new entries, now %lld, %lu ms; system data and steps %lu ms\n", added,
+                 (long long)g_arcCount, (unsigned long)(t1 - t0), (unsigned long)(osGetTime() - t1));
+    g_arcLast = osGetTime();
+    g_arcBusy = false;
 }
 
 static void archiveStart(bool onlyHistory)
@@ -5524,7 +5568,9 @@ static void archiveStart(bool onlyHistory)
 static void archiveWait(void)
 {
     if (!g_arcThread) return;
+    g_arcHurry = true;   /* (only the system data is skipped: the entries are always written) */
     threadJoin(g_arcThread, U64_MAX);
+    g_arcHurry = false;
     threadFree(g_arcThread);
     g_arcThread = NULL;
 }
@@ -5620,7 +5666,6 @@ int main(int argc, char** argv)
     loadPcs();
     if (g_playLogOpen) playLogTick(false, 0);
     playLogStartThread();
-    archiveStart(false);
     loadFavs();
     scanGames();
 
@@ -5672,6 +5717,8 @@ int main(int argc, char** argv)
     Thread srvs[SERVER_SLOTS];
     for (int i = 0; i < SERVER_SLOTS; i++)
         srvs[i] = threadCreate(serverThread, (void*)(intptr_t)i, 0x4000, prio + 1, -2, false);
+    /* the archive once the app listens: the SD card free for the game list until then */
+    archiveStart(false);
 
     u32 lastVideoFrames = (u32)-1;
     bool lastZoom = !g_zoom, lastHaveVideo = true;
