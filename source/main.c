@@ -118,7 +118,7 @@ enum StrId
     S_M_CLOCK, S_C_NONE, S_C_INFO, S_C_DAY, S_C_DAYS, S_C_FWD, S_C_BACK, S_C_REAL, S_C_PEN1,
     S_C_PEN2, S_C_PENHINT, S_C_PC, S_C_SHIFT, S_C_HINT, S_C_SHIFTHINT, S_C_JUMPLINE, S_C_BLOCK,
     S_C_NOCHANGE,
-    S_M_PLAYLOG, S_PL_FAIL, S_PL_OK,
+    S_PL_FAIL, S_PL_OK,
     S_ARC_OK, S_ARC_FAIL, S_C_HJUMP, S_C_HSET, S_ARC_BUSY, S_ARC_SAME,
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
@@ -134,7 +134,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A start  X fav  Y reload  L/R tab", "A start  X fav  Y reload  L/R tab  B back", "Running:",
         "SELECT+START: menu   L+R+SELECT+START hold: quit", "C-stick: down = games, up = display",
         "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "Bottom DS size",
-        "Turn top screen off", "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
+        "Top screen light off", "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
         "A select   B close", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
         "A / B to choose", "PC = copied to the PC", "WiFi", "data", "Waiting:", "English",
@@ -148,20 +148,20 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A load   B back", "Load this backup onto the 3DS?", "The current save is kept as a backup.",
         "The game in melonDS is ended for this.", "Load backup", "Loading the backup...",
         "L+R+A confirm   B back",
-        "Screenshot shows", "both screens", "top screen", "bottom screen", "both, separate files",
+        "Screenshot", "both screens", "top screen", "bottom screen", "both, separate files",
         "Battery/WiFi at the top", "Battery", "WiFi",
         "DS - melonDS", "3DS - Azahar", "No games in Azahar's game list.",
         "To start a DS game: connect melonDS", "To start a 3DS game: connect Azahar",
         "3DS = also installed on this 3DS",
         "Picture glitches", "allow (smoother)", "never (pauses briefly)",
-        "Picture timing", "even (recommended)", "fast (may stutter)",
-        "Clock / time jump", "Time jump: none (real time)", "Time jump: %s", "%+d day", "%+d days",
-        "1 day forward", "1 day back", "Back to the real time", "Remove lock - step 1: %d days back",
-        "Remove lock - step 2: real time", "Then start the game once, then step 2",
+        "Picture timing", "even (default)", "fast",
+        "Clock", "Time jump: none (real time)", "Time jump: %s", "%+d day", "%+d days",
+        "1 day forward", "1 day back", "Back to the real time", "Remove the lock - step 1: %d days back",
+        "Remove the lock - step 2: real time", "Then start the game once, then step 2",
         "Clock from the PC", "Own shift: %+d h", "L+R+A: do it (the 3DS restarts)  B back",
         "A +1 h   Y -1 h   B back", "Time jump %s", "Time jump on: the PC cannot connect",
         "The clock is already right",
-        "Play time in the Activity Log", "Activity Log: check failed - switched off",
+        "Activity Log: check failed - switched off",
         "Activity Log: entry checked",
         "Activity Log: %d new entries archived", "Activity Log archive: could not be written",
         "Time jump (games; left out of stats)", "Set the clock (correction)",
@@ -173,7 +173,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
-        "smooth (a bit later)",
+        "smooth",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -181,7 +181,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A Start  X Favorit  Y neu  L/R Tab", "A Start  X Favorit  Y neu  L/R Tab  B zurück", "Läuft:",
         "SELECT+START: Menü   L+R+SELECT+START halten: Ende", "C-Stick: runter = Spiele, hoch = Anzeige",
         "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe unten",
-        "Oberen Bildschirm ausschalten", "Screenshot machen (wird am PC gespeichert)", "Sprache",
+        "Beleuchtung oben aus", "Screenshot machen (wird am PC gespeichert)", "Sprache",
         "Zurück zum Spiel", "App beenden", "A auswählen   B schließen",
         "Starte Spiel - warte auf melonDS...", "Screenshot angefordert", "melonDS ist nicht verbunden",
         "WLAN konnte nicht gestartet werden.", "Ist WLAN an? START zum Beenden.", "Mit A / B wählen",
@@ -196,20 +196,20 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A laden   B zurück", "Dieses Backup auf den 3DS laden?", "Der aktuelle Spielstand wird als Backup aufgehoben.",
         "Das Spiel in melonDS wird dafür beendet.", "Backup laden", "Backup wird geladen...",
         "L+R+A bestätigen   B zurück",
-        "Screenshot zeigt", "beide Bildschirme", "oberen Bildschirm", "unteren Bildschirm", "beide, eigene Dateien",
+        "Screenshot", "beide Bildschirme", "oberen Bildschirm", "unteren Bildschirm", "beide, eigene Dateien",
         "Akku/WLAN oben anzeigen", "Akku", "WLAN",
         "DS - melonDS", "3DS - Azahar", "Keine Spiele in Azahars Spieleliste.",
         "Für DS-Spiele: melonDS verbinden", "Für 3DS-Spiele: Azahar verbinden",
         "3DS = auch auf diesem 3DS installiert",
         "Bildfehler", "erlauben (flüssiger)", "nie (hält kurz an)",
-        "Bild-Takt", "gleichmäßig (empfohlen)", "schnell (kann ruckeln)",
-        "Uhrzeit / Zeitsprung", "Zeitsprung: keiner (echte Zeit)", "Zeitsprung: %s", "%+d Tag", "%+d Tage",
-        "1 Tag vor", "1 Tag zurück", "Zurück auf echte Zeit", "Sperre entfernen 1: %d Tage zurück",
-        "Sperre entfernen 2: echte Zeit", "Dann Spiel einmal starten, dann Schritt 2",
+        "Bild-Takt", "gleichmäßig (Standard)", "schnell",
+        "Uhrzeit", "Zeitsprung: keiner (echte Zeit)", "Zeitsprung: %s", "%+d Tag", "%+d Tage",
+        "1 Tag vor", "1 Tag zurück", "Zurück auf echte Zeit", "Sperre entfernen – Schritt 1: %d Tage zurück",
+        "Sperre entfernen – Schritt 2: echte Zeit", "Dann Spiel einmal starten, dann Schritt 2",
         "Uhr vom PC übernehmen", "Eigene Verschiebung: %+d h", "L+R+A: ausführen (3DS startet neu)  B zurück",
         "A +1 h   Y -1 h   B zurück", "Zeitsprung %s", "Zeitsprung aktiv: PC kann nicht verbinden",
         "Die Uhr stimmt schon",
-        "Spielzeit im Aktivitätslog", "Aktivitätslog: Prüfung fehlgeschlagen – aus",
+        "Aktivitätslog: Prüfung fehlgeschlagen – aus",
         "Aktivitätslog: Eintrag geprüft",
         "Aktivitätslog: %d neue Einträge archiviert", "Aktivitätslog-Archiv: Schreiben fehlgeschlagen",
         "Zeitsprung (für Spiele, aus Statistik raus)", "Uhr stellen (Korrektur)",
@@ -221,7 +221,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
-        "ruhig (etwas später)",
+        "ruhig",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -248,7 +248,7 @@ static const char* const g_strKeys[] = {
     "menu_clock", "clock_none", "clock_info", "clock_day", "clock_days", "clock_fwd", "clock_back",
     "clock_real", "clock_penalty1", "clock_penalty2", "clock_penalty_hint", "clock_pc", "clock_shift",
     "clock_hint", "clock_shift_hint", "clock_jump_line", "clock_block", "clock_nochange",
-    "menu_playlog", "playlog_fail", "playlog_ok",
+    "playlog_fail", "playlog_ok",
     "archive_ok", "archive_fail", "clock_head_jump", "clock_head_set", "archive_busy", "archive_same",
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
@@ -6081,11 +6081,10 @@ int main(int argc, char** argv)
         enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[32], itemCount = 0;   /* (every MI_* at most once) */
         bool playing = g_gameStarted && !g_launchPending;
+        /* game */
         if (g_gameStarted) items[itemCount++] = MI_BACK;
         items[itemCount++] = MI_GAMES;
-        /* screenshot: melonDS and Azahar (both save it on the PC) */
-        if (playing && g_tcpConnected) items[itemCount++] = MI_SHOT;
-        items[itemCount++] = MI_SHOTMODE;
+        if (playing && g_tcpConnected) items[itemCount++] = MI_STOP;
         /* backups: of the running game, else of the game selected in the list */
         int bakGame = -1;
         if (g_gameStarted && !native)
@@ -6104,22 +6103,26 @@ int main(int argc, char** argv)
         if (g_tab == 1) bakGame = -1;   /* the 3DS list: Azahar's backups */
         if (bakGame >= 0 && g_connected[0] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
-        /* the DS sizes: only where DS games are - melonDS runs one, or the DS list is open */
+        /* screenshot: melonDS and Azahar (both save it on the PC) */
+        if (playing && g_tcpConnected) items[itemCount++] = MI_SHOT;
+        items[itemCount++] = MI_SHOTMODE;
+        /* picture: both screens (3DS games from Azahar, DS games from melonDS); the DS sizes
+           only where DS games are - melonDS runs one, or the DS list is open */
+        items[itemCount++] = MI_BOTTOM;
+        items[itemCount++] = MI_TOPVIDEO;
         bool dsHere = g_connected[0] && (g_gameStarted ? !native : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
         if (dsHere) items[itemCount++] = MI_TOPSIZE;
-        items[itemCount++] = MI_BOTTOM;
-        /* the top screen too: 3DS games (Azahar) and DS games (melonDS), video or tiles */
-        items[itemCount++] = MI_TOPVIDEO;
+        if (!g_videoOff || g_topVideo) items[itemCount++] = MI_PACE;
+        if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
+        /* this 3DS */
         items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
-        if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
-        if (!g_videoOff || g_topVideo) items[itemCount++] = MI_PACE;
         items[itemCount++] = MI_FFSOUND;
+        /* the rest */
         if (!g_gameStarted) items[itemCount++] = MI_CLOCK;   /* restarts the 3DS: not while playing */
         items[itemCount++] = MI_PLAYLOG;
         items[itemCount++] = MI_LANG;
-        if (playing && g_tcpConnected) items[itemCount++] = MI_STOP;
         items[itemCount++] = MI_QUIT;
         if (linkCursor >= itemCount) linkCursor = itemCount - 1;
         if (linkCursor < 0) linkCursor = 0;
