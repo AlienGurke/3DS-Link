@@ -165,7 +165,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Activity Log: entry checked",
         "Activity Log: %d new entries archived", "Activity Log archive: could not be written",
         "Time jump (games; left out of stats)", "Set the clock (correction)",
-        "Activity Log: archiving... (first time: a few s)", "Activity Log: archive up to date",
+        "Activity Log: archiving...", "Activity Log: archive up to date",
         "Play time", "Copy all data to my PCs", "PCs:", "exchanges", "exchanges nothing",
         "No PC yet - it is asked when one connects", "A change  X delete its play time  B back",
         "New PC: %s", "Exchange play time with this PC?", "Yes, my PC (take play time along)",
@@ -213,7 +213,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Aktivitätslog: Eintrag geprüft",
         "Aktivitätslog: %d neue Einträge archiviert", "Aktivitätslog-Archiv: Schreiben fehlgeschlagen",
         "Zeitsprung (für Spiele, aus Statistik raus)", "Uhr stellen (Korrektur)",
-        "Aktivitätslog wird gesichert... (1. Mal: paar Sek.)", "Aktivitätslog: Archiv aktuell",
+        "Aktivitätslog wird gesichert...", "Aktivitätslog: Archiv aktuell",
         "Spielzeit", "Alle Daten auf meine PCs kopieren", "PCs:", "tauscht aus", "tauscht nichts aus",
         "Noch kein PC – gefragt wird beim Verbinden", "A ändern  X Spielzeit löschen  B zurück",
         "Neuer PC: %s", "Spielzeit mit diesem PC austauschen?", "Ja, mein PC (Spielzeit mitnehmen)",
@@ -6562,6 +6562,14 @@ int main(int argc, char** argv)
         /* while the Activity Log is being archived, the line says so (unless something
            more important is shown) */
         snprintf(status, sizeof(status), "%s", g_statusText[0] || !g_arcBusy ? g_statusText : T(S_ARC_BUSY));
+        /* something is still going on: a small turning line behind it, so it is plain when
+           it is done (archiving, a game starting) */
+        const char spin = "|/-\\"[(osGetTime() / 150) % 4];
+        if ((!g_statusText[0] && g_arcBusy) || g_launchPending)
+        {
+            size_t sl = strlen(status);
+            if (sl + 2 < sizeof(status)) { status[sl] = ' '; status[sl + 1] = spin; status[sl + 2] = 0; }
+        }
         snprintf(game, sizeof(game), "%s", g_currentGame);
         snprintf(xi, sizeof(xi), "%s", g_xferInfo);
         snprintf(xi2, sizeof(xi2), "%s", g_xferInfo2);
@@ -6614,9 +6622,10 @@ int main(int argc, char** argv)
         {
             char st[2][40];
             for (int i = 0; i < 2; i++)
-                snprintf(st[i], sizeof(st[i]), "%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
+                snprintf(st[i], sizeof(st[i]), "%s%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
                          g_connected[i] ? T(S_CONNECTED) : T(S_WAITING),
-                         g_connected[i] && CI(g_client) == i && g_connected[1 - i] ? "*" : "");
+                         g_connected[i] && CI(g_client) == i && g_connected[1 - i] ? "*" : "",
+                         g_connected[i] ? "" : (const char[]){ ' ', spin, 0 });
             setLine(4, "%-12s %s\x1b[0m   Azahar: %s", "melonDS:", st[0], st[1]);
         }
         setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
