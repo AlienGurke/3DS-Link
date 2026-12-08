@@ -6520,7 +6520,8 @@ int main(int argc, char** argv)
                 if (g_wifi <= 3) wifi[3] = 0;
                 const char* batColor = g_charging ? "\x1b[32m" : g_battery <= 20 ? "\x1b[31m" : g_battery <= 30 ? "\x1b[33m" : "\x1b[37m";
                 int visible = (int)(strlen(T(S_BAT)) + 1 + strlen(bat) + 2 + strlen(T(S_WIFI)) + 1 + 3);
-                snprintf(st, sizeof(st), "\x1b[1;%dH\x1b[90m%s %s%s \x1b[90m %s \x1b[37m%s", 51 - visible,
+                /* (first the rest of the line cleared: a longer text of another language) */
+                snprintf(st, sizeof(st), "\x1b[K\x1b[1;%dH\x1b[90m%s %s%s \x1b[90m %s \x1b[37m%s", 51 - visible,
                          T(S_BAT), batColor, bat, T(S_WIFI), wifi);
             }
             setLine(1, "\x1b[36m%s\x1b[0m  \x1b[90mv%u%s", T(S_TITLE), (unsigned)LINK_VERSION, st);
