@@ -101,7 +101,7 @@ enum StrId
 {
     S_TITLE, S_IP, S_CONNECTED, S_WAITING, S_CONTROLS, S_ACTIVE, S_PICTURE, S_DISPLAY,
     S_ENLARGED, S_ORIGINAL, S_PICK_GAME, S_NO_GAMES, S_LIST_HINT, S_LIST_HINT_BACK, S_RUNNING,
-    S_HINT_MENU, S_HINT_CSTICK, S_HINT_CONNECT, S_MENU_TITLE, S_M_GAMES, S_M_DISPLAY, S_M_TOPOFF,
+    S_HINT_MENU, S_HINT_CSTICK, S_HINT_CONNECT, S_MENU_TITLE, S_M_GAMES, S_M_DISPLAY,
     S_M_SHOT, S_M_LANG, S_M_BACK, S_M_QUIT, S_MENU_HINT, S_STARTING, S_SHOT_REQ, S_NOT_CONNECTED,
     S_WIFI_FAIL, S_WIFI_FAIL2, S_ASK_HINT, S_PC_COPIED, S_XFER_WIFI, S_XFER_DATA, S_XFER_WAIT,
     S_LANGNAME,
@@ -123,7 +123,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
-    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH,
+    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK,
     S_COUNT
 };
 
@@ -134,7 +134,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A start  X fav  Y reload  L/R tab", "A start  X fav  Y reload  L/R tab  B back", "Running:",
         "HOME: 3DS Link menu (HOME again: HOME Menu)", "C-stick: down = games, up = display",
         "In melonDS: 3DS Link > Connect to 3DS", "3DS Link menu", "Game list", "Bottom DS size",
-        "Top screen light off", "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
+        "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
         "A select   B close   HOME: HOME Menu", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
         "A / B to choose", "PC = copied to the PC", "WiFi", "data", "Waiting:", "English",
@@ -173,7 +173,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
-        "smooth", "Pause the game in this menu", "off (touch still works)",
+        "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -181,7 +181,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A Start  X Favorit  Y neu  L/R Tab", "A Start  X Favorit  Y neu  L/R Tab  B zurück", "Läuft:",
         "HOME: 3DS-Link-Menü (noch mal HOME: HOME-Menü)", "C-Stick: runter = Spiele, hoch = Anzeige",
         "In melonDS: 3DS Link > Mit 3DS verbinden", "3DS-Link-Menü", "Spieleliste", "DS-Größe unten",
-        "Beleuchtung oben aus", "Screenshot machen (wird am PC gespeichert)", "Sprache",
+        "Screenshot machen (wird am PC gespeichert)", "Sprache",
         "Zurück zum Spiel", "App beenden", "A auswählen   B schließen   HOME: HOME-Menü",
         "Starte Spiel - warte auf melonDS...", "Screenshot angefordert", "melonDS ist nicht verbunden",
         "WLAN konnte nicht gestartet werden.", "Ist WLAN an? START zum Beenden.", "Mit A / B wählen",
@@ -221,7 +221,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
-        "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)",
+        "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -231,7 +231,7 @@ static char g_tr[S_COUNT][80];   /* current language, already in code page 437 *
 static const char* const g_strKeys[] = {
     "title", "ip", "connected", "waiting", "controls", "active", "picture", "display",
     "enlarged", "original", "pick_game", "no_games", "list_hint", "list_hint_back", "running",
-    "hint_menu", "hint_cstick", "hint_connect", "menu_title", "menu_games", "menu_display", "menu_topoff",
+    "hint_menu", "hint_cstick", "hint_connect", "menu_title", "menu_games", "menu_display",
     "menu_shot", "menu_lang", "menu_back", "menu_quit", "menu_hint", "starting", "shot_requested", "not_connected",
     "wifi_fail", "wifi_fail2", "ask_hint", "pc_copied", "xfer_wifi", "xfer_data", "xfer_wait",
     "language_name",
@@ -253,7 +253,7 @@ static const char* const g_strKeys[] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
-    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch",
+    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -734,6 +734,7 @@ static u16 g_topImage[ROT_SLOTS][LINK_H264_WIDTH * 400];
 static u16 g_topRight[ROT_SLOTS][LINK_H264_WIDTH * 400];   /* the right eye (3D) */
 static volatile bool g_topHas[ROT_SLOTS], g_topStereo[ROT_SLOTS];
 static bool g_topVideo = false;            /* setting: "Top screen picture" */
+static bool g_topDark = false;             /* ... off, and the top screen dark while playing */
 static volatile bool g_topWant = false;    /* asked for now (LINK_INPUT_TOP) */
 /* tiles: what the picture being received holds - LINK_FRAME_TOP / STEREO / NOBOTTOM (META 1) -
    and whether type HALF is BC1 there (LINK_FRAME_BC1) */
@@ -3968,6 +3969,20 @@ static void inputThread(void* arg)
             }
         }
         prevHeld = held;
+        /* up/down held in a list or menu: repeats after 0.4 s, then every 70 ms */
+        {
+            static u64 repAt[32];
+            const u32 rep = KEY_DUP | KEY_DDOWN | KEY_CPAD_UP | KEY_CPAD_DOWN;
+            u64 now = osGetTime();
+            for (int b = 0; b < 32; b++)
+            {
+                u32 bit = 1u << b;
+                if (!(rep & bit)) continue;
+                if (down & bit) repAt[b] = now + 400;
+                else if ((held & bit) && repAt[b] && now >= repAt[b]) { down |= bit; repAt[b] = now + 70; }
+                else if (!(held & bit)) repAt[b] = 0;
+            }
+        }
         /* L + R + A: confirmation for things that cannot be undone */
         if ((down & KEY_A) && (held & KEY_L) && (held & KEY_R)) g_confirmPress = true;
 
@@ -4385,6 +4400,7 @@ static void loadConfig(void)
         else if (sscanf(line, "playlog=%d", &v) == 1) { /* always on now */ }
         else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
         else if (sscanf(line, "topvideo=%d", &v) == 1) g_topVideo = v != 0;
+        else if (sscanf(line, "topdark=%d", &v) == 1) g_topDark = v != 0;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
         else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR : LINK_CLIENT_MELONDS;
@@ -4449,6 +4465,7 @@ static void saveConfigLocked(void)
     fprintf(f, "playlog=%d\n", g_playLog ? 1 : 0);
     fprintf(f, "copytopc=%d\n", g_copyToPc ? 1 : 0);
     fprintf(f, "topvideo=%d\n", g_topVideo ? 1 : 0);
+    fprintf(f, "topdark=%d\n", g_topDark ? 1 : 0);
     fprintf(f, "playlogopen=%llx\n", (unsigned long long)g_playLogOpen);
     fprintf(f, "lang=%d\n", g_lang);
     fprintf(f, "client=%d\n", (int)g_client);
@@ -6078,7 +6095,16 @@ int main(int argc, char** argv)
         if (lidDark) setTopBacklight(false);
         else if (wasLidDark) setTopBacklight(true);
         wasLidDark = lidDark;
-        if (!lidDark && g_topOff && (g_menuOpen || g_linkMenuOpen || g_clockOpen || g_timeOpen || askActive || localAsk != LA_NONE)) setTopBacklight(true);
+        {
+            /* "Top screen picture: off (dark)": dark while the game runs, lit for any menu,
+               list or question and when no game runs */
+            bool shown = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen ||
+                         askActive || localAsk != LA_NONE || g_pcAskPending;
+            if (!lidDark && g_topOff && shown) setTopBacklight(true);
+            else if (!lidDark && g_topDark && !g_topVideo)
+                setTopBacklight(!g_gameStarted);
+            else if (!lidDark && g_topOff && !g_gameStarted) setTopBacklight(true);
+        }
         /* no picture (no game, or it ended): the bottom screen dark - except for a moment when
            the DS size is chosen. Its light comes back with the next picture. */
         {
@@ -6087,7 +6113,7 @@ int main(int argc, char** argv)
         }
 
         /* the menu: only what makes sense right now */
-        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_TOPOFF, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
+        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
         int items[32], itemCount = 0;   /* (every MI_* at most once) */
         bool playing = g_gameStarted && !g_launchPending;
         /* game */
@@ -6125,7 +6151,6 @@ int main(int argc, char** argv)
         if (!g_videoOff || g_topVideo) items[itemCount++] = MI_PACE;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
         /* this 3DS */
-        items[itemCount++] = MI_TOPOFF;
         items[itemCount++] = MI_STATUSBAR;
         items[itemCount++] = MI_FFSOUND;
         items[itemCount++] = MI_MENUPAUSE;
@@ -6257,7 +6282,10 @@ int main(int argc, char** argv)
                     saveConfig();
                     break;
                 case MI_TOPVIDEO:
-                    g_topVideo = !g_topVideo;
+                    /* on -> off -> off (dark) -> on */
+                    if (g_topVideo) { g_topVideo = false; g_topDark = false; }
+                    else if (!g_topDark) g_topDark = true;
+                    else { g_topVideo = true; g_topDark = false; }
                     g_haveVideoEv |= 3;   /* with the bottom off, the picture only goes for the top */
                     saveConfig();
                     break;
@@ -6265,10 +6293,6 @@ int main(int argc, char** argv)
                     g_videoOff = !g_videoOff;
                     g_haveVideoEv |= 3;
                     saveConfig();
-                    break;
-                case MI_TOPOFF:
-                    CLOSE_MENU();
-                    if (g_gameStarted) setTopBacklight(false);
                     break;
                 case MI_SHOT:
                     LightLock_Lock(&g_lock);
@@ -6675,10 +6699,9 @@ int main(int argc, char** argv)
                     break;
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF_TOUCH) : T(S_ON)); break;
-                case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : T(S_OFF)); break;
+                case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : g_topDark ? T(S_OFF_DARK) : T(S_OFF)); break;
                 case MI_TOPSIZE: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPSIZE),
                                           g_topZoom == 2 ? T(S_FULLSCREEN) : g_topZoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
-                case MI_TOPOFF: snprintf(label, sizeof(label), "%s", T(S_M_TOPOFF)); break;
                 case MI_FFSOUND: snprintf(label, sizeof(label), "%s: %s", T(S_M_FFSOUND), g_ffSound ? T(S_ON) : T(S_OFF)); break;
                 case MI_MENUPAUSE: snprintf(label, sizeof(label), "%s: %s", T(S_M_MENUPAUSE), g_menuPause ? T(S_ON) : T(S_OFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
