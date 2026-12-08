@@ -6100,10 +6100,11 @@ int main(int argc, char** argv)
                list or question and when no game runs */
             bool shown = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen ||
                          askActive || localAsk != LA_NONE || g_pcAskPending;
-            if (!lidDark && g_topOff && shown) setTopBacklight(true);
-            else if (!lidDark && g_topDark && !g_topVideo)
-                setTopBacklight(!g_gameStarted);
-            else if (!lidDark && g_topOff && !g_gameStarted) setTopBacklight(true);
+            if (!lidDark)
+            {
+                if (shown || !g_gameStarted) setTopBacklight(true);
+                else if (g_topDark && !g_topVideo) setTopBacklight(false);
+            }
         }
         /* no picture (no game, or it ended): the bottom screen dark - except for a moment when
            the DS size is chosen. Its light comes back with the next picture. */
