@@ -4867,25 +4867,33 @@ static bool playNote(u32 type, u64 tid, bool* landed)
     playCheckLog("note type %lu tid %016llX at minute %lu: result %08lX\n", (unsigned long)type,
                  (unsigned long long)tid, (unsigned long)want, (unsigned long)r);
     if (R_FAILED(r)) return false;
+    if (landed) *landed = true;
+    /* read back: while the system is busy writing its log, the reading can still show the
+       entries from before for a moment - so a few tries (up to ~3 s). The minute may differ by
+       a few (the app's clock drifts against the system's). Not seen even then, but the system
+       said yes: taken as written - otherwise a game stayed "started" without its end */
     PlayEntry e[4];
-    int n = playHistoryLast(e, 4);
-    /* landed: the newest entry is this title and type (the length cannot tell - a full ring
-       stays at 73000) */
-    if (landed && n > 0)
-        *landed = (((u64)e[n - 1].tidHigh << 32) | e[n - 1].tidLow) == tid && (e[n - 1].info & 15) == type;
+    int n = 0;
+    for (int tries = 0; tries < 12; tries++)
+    {
+        if (tries) svcSleepThread(250000000LL);
+        n = playHistoryLast(e, 4);
+        for (int i = n - 1; i >= 0; i--)
+        {
+            u64 t = ((u64)e[i].tidHigh << 32) | e[i].tidLow;
+            u32 m = e[i].info >> 4;
+            if (t == tid && (e[i].info & 15) == type && m + 5 >= want && m <= want + 5)
+            {
+                if (tries) playCheckLog("  read back after %d tries\n", tries + 1);
+                return true;
+            }
+        }
+    }
     for (int i = 0; i < n; i++)
         playCheckLog("  read %08lX%08lX type %lu minute %lu\n", (unsigned long)e[i].tidHigh,
                      (unsigned long)e[i].tidLow, (unsigned long)(e[i].info & 15), (unsigned long)(e[i].info >> 4));
-    for (int i = n - 1; i >= 0; i--)
-    {
-        u64 t = ((u64)e[i].tidHigh << 32) | e[i].tidLow;
-        if (t == tid && (e[i].info & 15) == type)
-        {
-            u32 m = e[i].info >> 4;
-            return m + 1 >= want && m <= want + 1;
-        }
-    }
-    return false;
+    playCheckLog("  not read back - taken as written (the system said yes)\n");
+    return true;
 }
 
 static u64 ownProgramId(void)
