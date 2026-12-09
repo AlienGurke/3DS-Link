@@ -3947,6 +3947,12 @@ static bool mapTouch(u16 px, u16 py, bool zoom, u16* dx, u16* dy)
    round (g_mainBeat); the input thread notes a stand still, the main loop writes it to
    activity-check.txt afterwards */
 static volatile u64 g_mainBeat = 0;
+static volatile u64 g_inputBeat = 0;            /* the input thread, watched by the state thread */
+static const char* volatile g_inputStage = "start";
+static const char* volatile g_inStallStage = NULL;
+static volatile u64 g_inStallFrom = 0;
+static volatile bool g_arcHistBusy = false;    /* the Activity Log entries are being read */
+static u64 g_appStart = 0;
 static const char* volatile g_mainStage = "start";
 static const char* volatile g_stallStage = NULL;
 static volatile u64 g_stallFrom = 0;
@@ -3989,6 +3995,8 @@ static void inputThread(void* arg)
             havePeer = false;
         }
 
+        g_inputBeat = osGetTime();
+        g_inputStage = "keys";
         hidScanInput();
         u32 held = hidKeysHeld();
         {
@@ -4046,6 +4054,7 @@ static void inputThread(void* arg)
         }
         else if (capture)
         {
+            g_inputStage = "status lock";
             LightLock_Lock(&g_lock);
             g_menuKeys |= down;
             LightLock_Unlock(&g_lock);
@@ -4103,6 +4112,7 @@ static void inputThread(void* arg)
             ip.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
                         (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
                        LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
+            g_inputStage = "sending to the other emulator";
             sendto(g_udpFd, &ip, sizeof(ip), 0, (struct sockaddr*)&peers[1 - act], sizeof(peers[1 - act]));
             lastIdleSend = osGetTime();
         }
@@ -4111,6 +4121,7 @@ static void inputThread(void* arg)
         circlePosition cpad, cstick;
         hidTouchRead(&touch);
         hidCircleRead(&cpad);
+        g_inputStage = "C-stick";
         irrstCstickRead(&cstick);
         if (capture)
         {
@@ -4153,6 +4164,7 @@ static void inputThread(void* arg)
             p.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
                        (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
                        LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
+            g_inputStage = "ack lock";
             LightLock_Lock(&g_ackLock);
             if (g_ackValid)
             {
@@ -4192,12 +4204,14 @@ static void inputThread(void* arg)
                 if (repeatDue && !inputChanged) repeatSends--;
                 p.id = packetId++;
                 g_inSentTick[p.id & 255] = svcGetSystemTick();
+                g_inputStage = "sending to the PC";
                 sendto(g_udpFd, &p, sizeof(p), 0, (struct sockaddr*)&peer, sizeof(peer));
                 lastSent = p;
                 lastSendTime = now;
             }
         }
 
+        g_inputStage = "menu keys lock";
         LightLock_Lock(&g_lock);
         g_input.keys = held;
         g_input.touch = touch;
@@ -5556,14 +5570,18 @@ static void archiveThread(void* arg)
 {
     const bool onlyHistory = arg != NULL;
     g_arcBusy = true;
+    g_arcHistBusy = true;
     /* (at the start: what the Activity Log holds, for checking - here, not in the main loop:
        reading it took a while and 3DS Link waited) */
+    u64 td = osGetTime();
     if (!onlyHistory) playHistoryDump("app start");
     u64 t0 = osGetTime();
+    if (!onlyHistory) playCheckLog("archive: Activity Log read for checking in %lu ms\n", (unsigned long)(t0 - td));
     int added = archiveSync();
     if (!onlyHistory) archiveConsole();
     u64 t1 = osGetTime();
     /* the entries are what counts: said now, the system data goes on quietly */
+    g_arcHistBusy = false;
     LightLock_Lock(&g_lock);
     if (added > 0) snprintf(g_statusText, sizeof(g_statusText), T(S_ARC_OK), added);
     else if (added < 0) snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_FAIL));
@@ -5683,6 +5701,10 @@ static void stateThread(void* arg)
         u64 now = osGetTime();
         bool bat = lastBattery == 0 || now - lastBattery >= 30000;
         if (bat) lastBattery = now;
+        {
+            u64 beat = g_inputBeat;
+            if (beat && !g_inStallStage && osGetTime() - beat > 300) { g_inStallFrom = beat; g_inStallStage = g_inputStage; }
+        }
         readConsoleState(bat);
         if (g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
         for (int i = 0; i < 5 && g_running; i++) svcSleepThread(100000000LL);
@@ -5703,6 +5725,7 @@ static void exitStep(const char* what)
 
 int main(int argc, char** argv)
 {
+    g_appStart = osGetTime();
     (void)argc; (void)argv;
 
     gfxInitDefault();
@@ -5810,6 +5833,15 @@ int main(int argc, char** argv)
         {
             playCheckLog("main loop stood still %lu ms at: %s\n", (unsigned long)(osGetTime() - g_stallFrom), g_stallStage);
             g_stallStage = NULL;
+        }
+        if (g_inStallStage && osGetTime() - g_inputBeat < 100)
+        {
+            playCheckLog("input thread stood still %lu ms at: %s\n", (unsigned long)(g_inputBeat - g_inStallFrom), g_inStallStage);
+            g_inStallStage = NULL;
+        }
+        {
+            static bool firstRound = true;
+            if (firstRound) { firstRound = false; playCheckLog("start: main loop %lu ms after the app started\n", (unsigned long)(osGetTime() - g_appStart)); }
         }
         InputState in;
         LightLock_Lock(&g_lock);
@@ -6647,7 +6679,9 @@ int main(int argc, char** argv)
         /* something is still going on: a small turning line behind it, so it is plain when
            it is done (archiving, a game starting) */
         const char spin = "|/-\\"[(osGetTime() / 150) % 4];
-        if ((!g_statusText[0] && g_arcBusy) || g_launchPending)
+        if (g_arcHistBusy && !g_launchPending)
+            snprintf(status, sizeof(status), "%s", T(S_ARC_BUSY));   /* (over other news) */
+        if ((!g_statusText[0] && g_arcBusy) || g_arcHistBusy || g_launchPending)
         {
             size_t sl = strlen(status);
             if (sl + 2 < sizeof(status)) { status[sl] = ' '; status[sl + 1] = spin; status[sl + 2] = 0; }
