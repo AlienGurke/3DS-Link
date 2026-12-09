@@ -141,7 +141,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
-    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK,
+    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
     S_COUNT
 };
 
@@ -191,7 +191,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
-        "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)",
+        "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -239,7 +239,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
-        "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)",
+        "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -271,7 +271,7 @@ static const char* const g_strKeys[] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
-    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark",
+    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -4476,7 +4476,7 @@ static void loadConfig(void)
         else if (sscanf(line, "penaltystep=%d", &v) == 1) g_penaltyStep = v;
         else if (sscanf(line, "penaltydays=%d", &v) == 1) g_penaltyDays = v >= 1 && v <= 30 ? v : 3;
         else if (sscanf(line, "clockshift=%d", &v) == 1) g_clockShiftH = v >= -12 && v <= 14 ? v : 0;
-        else if (sscanf(line, "playlog=%d", &v) == 1) { /* always on now */ }
+        else if (sscanf(line, "playlog=%d", &v) == 1) g_playLog = v != 0;
         else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
         else if (sscanf(line, "topvideo=%d", &v) == 1) g_topVideo = v != 0;
         else if (sscanf(line, "topdark=%d", &v) == 1) g_topDark = v != 0;
@@ -6580,26 +6580,27 @@ int main(int argc, char** argv)
         }
         else if (g_timeOpen && mk)
         {
-            /* 0: copy all to my PCs, then the PCs */
-            int tn = 1 + g_pcCount;
+            /* 0: into the Activity Log, 1: copy all to my PCs, then the PCs */
+            int tn = 2 + g_pcCount;
             if (timeCursor >= tn) timeCursor = tn - 1;
             if (mk & (KEY_DUP | KEY_CPAD_UP)) timeCursor = (timeCursor + tn - 1) % tn;
             if (mk & (KEY_DDOWN | KEY_CPAD_DOWN)) timeCursor = (timeCursor + 1) % tn;
             if (mk & KEY_B) { g_timeOpen = false; g_linkMenuOpen = true; }
             else if (mk & KEY_A)
             {
-                if (timeCursor == 0) { g_copyToPc = !g_copyToPc; saveConfig(); }
+                if (timeCursor == 0) { g_playLog = !g_playLog; saveConfig(); }
+                else if (timeCursor == 1) { g_copyToPc = !g_copyToPc; saveConfig(); }
                 else
                 {
                     GLOCK();
-                    KnownPc* p = &g_pcs[timeCursor - 1];
+                    KnownPc* p = &g_pcs[timeCursor - 2];
                     setPcState(p->id, NULL, p->state == PC_MINE ? PC_FOREIGN : PC_MINE);
                     GUNLOCK();
                 }
             }
-            else if ((mk & KEY_X) && timeCursor >= 1)
+            else if ((mk & KEY_X) && timeCursor >= 2)
             {
-                g_pcDelIdx = timeCursor - 1;
+                g_pcDelIdx = timeCursor - 2;
                 g_localAsk = LA_PCDEL;
             }
         }
@@ -7002,23 +7003,24 @@ int main(int argc, char** argv)
         else if (g_timeOpen)
         {
             setLine(10, "\x1b[36m%s\x1b[0m", T(S_M_PLAYTIME));
-            int tn = 1 + g_pcCount;
+            int tn = 2 + g_pcCount;
             if (timeCursor >= tn) timeCursor = tn - 1;
             int row = 11;
             for (int r = 0; r < tn && row < 25; r++)
             {
                 char label[80];
-                if (r == 0) snprintf(label, sizeof(label), "%s: %s", T(S_T_COPYPC), g_copyToPc ? T(S_ON) : T(S_OFF));
+                if (r == 0) snprintf(label, sizeof(label), "%s: %s", T(S_T_PLAYLOG), g_playLog ? T(S_ON) : T(S_OFF));
+                else if (r == 1) snprintf(label, sizeof(label), "%s: %s", T(S_T_COPYPC), g_copyToPc ? T(S_ON) : T(S_OFF));
                 else
                 {
                     char nm[60];
                     GLOCK();
-                    utf8ToCp437(nm, sizeof(nm), g_pcs[r - 1].name);
-                    bool mine = g_pcs[r - 1].state == PC_MINE;
+                    utf8ToCp437(nm, sizeof(nm), g_pcs[r - 2].name);
+                    bool mine = g_pcs[r - 2].state == PC_MINE;
                     GUNLOCK();
                     snprintf(label, sizeof(label), "%.26s: %s", nm, T(mine ? S_T_MINE : S_T_FOREIGN));
                 }
-                if (r == 1) { setLine(row++, ""); setLine(row++, "\x1b[36m%s", T(S_T_PCS)); }
+                if (r == 2) { setLine(row++, ""); setLine(row++, "\x1b[36m%s", T(S_T_PCS)); }
                 if (r == timeCursor) setLine(row++, "\x1b[47;30m> %-46.46s", label);
                 else setLine(row++, "  %-46.46s", label);
             }
