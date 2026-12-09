@@ -4789,28 +4789,6 @@ static int playHistoryLast(PlayEntry* out, int want)
 
 static u32 nowMinutes2000(void) { return (u32)((osGetTime() - 3155673600000ULL) / 60000); }
 
-/* the newest entries as text: sdmc:/3ds/3DS-Link/activity-log.txt (only read, for checking) */
-static void playHistoryDump(const char* why)
-{
-    static PlayEntry e[200];
-    int n = playHistoryLast(e, 200);
-    FILE* f = fopen("sdmc:/3ds/3DS-Link/activity-log.txt", "w");
-    if (!f) return;
-    fprintf(f, "# Activity Log, newest %d entries (%s); now %lu minutes since 2000\n# title id, type, minutes, date\n",
-            n, why, (unsigned long)nowMinutes2000());
-    for (int i = 0; i < n; i++)
-    {
-        u32 m = e[i].info >> 4;
-        s64 days = (s64)(m / 1440) + daysSince1900(2000, 1, 1);
-        int y, mo, d;
-        dateFromDays1900(days, &y, &mo, &d);
-        fprintf(f, "%08lX%08lX %2lu %8lu %04d-%02d-%02d %02lu:%02lu\n", (unsigned long)e[i].tidHigh,
-                (unsigned long)e[i].tidLow, (unsigned long)(e[i].info & 15), (unsigned long)m, y, mo, d,
-                (unsigned long)(m % 1440 / 60), (unsigned long)(m % 60));
-    }
-    fclose(f);
-}
-
 static Result playNotify(u32 type, u64 tid, u64 msSince2000)
 {
     Handle h;
@@ -4836,16 +4814,48 @@ static Result playNotify(u32 type, u64 tid, u64 msSince2000)
 #define PLAY_LEAVE 5u
 
 /* what each check saw, for finding out why one failed: sdmc:/3ds/3DS-Link/activity-check.txt */
+/* the check log: lines are only collected here and written by the state thread - the SD card
+   can be held for seconds while the system writes its Activity Log, and the main loop must
+   never wait for it */
+static LightLock g_checkLock;
+static char g_checkBuf[8192];
+static size_t g_checkLen = 0;
+static bool g_checkInit = false;
+
 static void playCheckLog(const char* fmt, ...)
 {
+    if (!g_checkInit) { LightLock_Init(&g_checkLock); g_checkInit = true; }
+    char line[320];
+    va_list a;
+    va_start(a, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, a);
+    va_end(a);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(line)) n = sizeof(line) - 1;
+    LightLock_Lock(&g_checkLock);
+    if (g_checkLen + (size_t)n < sizeof(g_checkBuf))
+    {
+        memcpy(g_checkBuf + g_checkLen, line, (size_t)n);
+        g_checkLen += (size_t)n;
+    }
+    LightLock_Unlock(&g_checkLock);
+}
+
+static void checkLogFlush(void)
+{
     static bool fresh = true;   /* a new file each time the app starts */
+    static char out[sizeof(g_checkBuf)];
+    if (!g_checkInit) return;
+    LightLock_Lock(&g_checkLock);
+    size_t n = g_checkLen;
+    memcpy(out, g_checkBuf, n);
+    g_checkLen = 0;
+    LightLock_Unlock(&g_checkLock);
+    if (!n && !fresh) return;
     FILE* f = fopen("sdmc:/3ds/3DS-Link/activity-check.txt", fresh ? "w" : "a");
     fresh = false;
     if (!f) return;
-    va_list a;
-    va_start(a, fmt);
-    vfprintf(f, fmt, a);
-    va_end(a);
+    fwrite(out, 1, n, f);
     fclose(f);
 }
 
@@ -4918,7 +4928,8 @@ static void playLogTick(bool on, u64 gameTid)
     snprintf(g_statusText, sizeof(g_statusText), "%s", T(ok ? S_PL_OK : S_PL_FAIL));
     GUNLOCK();
     saveConfig();
-    playHistoryDump(ok ? "after a note" : "a note did not match");
+    /* (no dump of the whole log here any more: reading 200 entries waited for the system's
+       own writing, up to 11 s, and held the Activity Log service meanwhile) */
 }
 
 /* The notes go to the Activity Log in a thread of their own: each one makes the system write
@@ -5591,10 +5602,7 @@ static void archiveThread(void* arg)
     g_arcHistBusy = true;
     /* (at the start: what the Activity Log holds, for checking - here, not in the main loop:
        reading it took a while and 3DS Link waited) */
-    u64 td = osGetTime();
-    if (!onlyHistory) playHistoryDump("app start");
     u64 t0 = osGetTime();
-    if (!onlyHistory) playCheckLog("archive: Activity Log read for checking in %lu ms\n", (unsigned long)(t0 - td));
     int added = archiveSync();
     if (!onlyHistory) archiveConsole();
     u64 t1 = osGetTime();
@@ -5725,6 +5733,7 @@ static void stateThread(void* arg)
         }
         readConsoleState(bat);
         if (g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
+        checkLogFlush();
         for (int i = 0; i < 5 && g_running; i++) svcSleepThread(100000000LL);
     }
 }
@@ -5744,6 +5753,8 @@ static void exitStep(const char* what)
 int main(int argc, char** argv)
 {
     g_appStart = osGetTime();
+    LightLock_Init(&g_checkLock);
+    g_checkInit = true;
     (void)argc; (void)argv;
 
     gfxInitDefault();
@@ -7108,10 +7119,19 @@ int main(int argc, char** argv)
     }
 
     exitStep("quit: main loop left");
+    checkLogFlush();
     aptSetHomeAllowed(true);   /* the system as usual again */
     playLogStopThread();
     exitStep("play log thread ended");
     if (g_playLogOpen) playLogTick(false, 0);   /* the game counts as ended with the app */
+    {
+        /* and the system done writing its log before the app is gone: a question to the same
+           service waits for that (twice the 3DS crashed right after quitting, each time while
+           this service was busy for seconds) */
+        s32 size = 0;
+        playHistoryWord(IPC_MakeHeader(0x809, 0, 0), &size);
+        svcSleepThread(300000000LL);
+    }
     exitStep("activity log noted");
     archiveWait();   /* the archive is never left half-written */
     exitStep("archive done");
@@ -7142,6 +7162,7 @@ int main(int argc, char** argv)
     if (g_mvdReady) mvdstdExit();
     irrstExit();
     exitStep("services closed");
+    checkLogFlush();
     setTopBacklight(true);
     setBottomBacklight(true);
     aptUnhook(&hookCookie);
