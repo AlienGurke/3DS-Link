@@ -36,6 +36,24 @@ static bool readRawRtc(u64* ms);
 /* shared state between main thread and server thread                  */
 
 static LightLock g_lock;
+static volatile int g_lockWaitLine = 0, g_lockWaitHeldAt = 0;
+static volatile u64 g_lockWaitMs = 0;
+/* g_lock with a note of where it was taken: if the main loop waits long for it, the check
+   log says who held it (the main loop stood still for seconds) */
+static volatile int g_lockLine = 0;
+static volatile u64 g_lockSince = 0;
+static void glock(int line)
+{
+    u64 t0 = osGetTime();
+    int holder = g_lockLine;   /* who has it now (0: nobody, as far as it shows) */
+    LightLock_Lock(&g_lock);
+    u64 waited = osGetTime() - t0;
+    if (waited > 300 && g_lockWaitLine == 0) { g_lockWaitMs = waited; g_lockWaitHeldAt = holder; g_lockWaitLine = line; }
+    g_lockLine = line;
+    g_lockSince = osGetTime();
+}
+#define GLOCK() glock(__LINE__)
+#define GUNLOCK() (g_lockLine = 0, LightLock_Unlock(&g_lock))
 static volatile bool g_running = true;
 static volatile bool g_tcpConnected = false;
 static char g_statusText[128] = "";
@@ -368,9 +386,9 @@ static void setStatusText(const char* s)
 {
     char c[128];
     utf8ToCp437(c, sizeof(c), s);
-    LightLock_Lock(&g_lock);
+    GLOCK();
     snprintf(g_statusText, sizeof(g_statusText), "%s", c);
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
 }
 
 /* user interface state (main thread draws, input thread routes keys) */
@@ -844,7 +862,7 @@ static volatile u64 g_lastVideoTime = 0;
 static void switchActive(u32 client)
 {
     if (client == g_client) return;
-    LightLock_Lock(&g_lock);
+    GLOCK();
     int o = CI(g_client), n = CI(client);
     g_saved[o].started = g_gameStarted;
     g_saved[o].pending = g_launchPending;
@@ -856,7 +874,7 @@ static void switchActive(u32 client)
     g_client = client;
     g_tcpConnected = g_connected[n];
     g_keepAwake = g_keepAwakeOf[n];
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
     setVideoGeometry(client);
     g_h264Reset = true;
     g_lastVideoTime = 0;
@@ -1020,7 +1038,7 @@ static void requestLaunch(int idx)
     u64 size = (stat(full, &st) == 0) ? (u64)st.st_size : 0;
 
     if (g_connected[0]) switchActive(LINK_CLIENT_MELONDS);   /* DS games run in melonDS */
-    LightLock_Lock(&g_lock);
+    GLOCK();
     memset(&g_event, 0, sizeof(g_event));
     g_event.type = LINK_EVENT_LAUNCH;
     g_event.romSize = size;
@@ -1032,7 +1050,7 @@ static void requestLaunch(int idx)
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", base);
     snprintf(g_lastGame, sizeof(g_lastGame), "%s", name);
     snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(false));
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
 
     g_gameStarted = true;
     g_launchPending = true;
@@ -1096,24 +1114,24 @@ static void readInstalled(void)
         }
         amExit();
     }
-    LightLock_Lock(&g_lock);
+    GLOCK();
     memcpy(g_instIds, ids, sizeof(u64) * (size_t)n);
     g_instCount = ok ? n : -1;
     g_instGen++;
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
 }
 
 /* the "3DS" marks of the list, from what is known to be installed */
 static void markInstalled(void)
 {
-    LightLock_Lock(&g_lock);
+    GLOCK();
     for (int i = 0; i < g_libCount; i++)
     {
         g_lib[i].on3ds = false;
         for (int j = 0; j < g_instCount; j++)
             if (g_lib[i].tid == g_instIds[j]) { g_lib[i].on3ds = true; break; }
     }
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
 }
 
 static void takeLibrary(char* text)
@@ -1150,7 +1168,7 @@ static void requestLaunchLib(int idx)
     if (idx < 0 || idx >= g_libCount) return;
     const LibGame* g = &g_lib[idx];
     if (g_connected[1]) switchActive(LINK_CLIENT_AZAHAR);   /* 3DS games run in Azahar */
-    LightLock_Lock(&g_lock);
+    GLOCK();
     memset(&g_event, 0, sizeof(g_event));
     g_event.type = LINK_EVENT_LAUNCH;
     g_event.romSize = g->tid;
@@ -1161,7 +1179,7 @@ static void requestLaunchLib(int idx)
     g_haveEvent = 1u << 1;
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", g->name);
     snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(true));
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
     g_gameStarted = true;
     g_launchPending = true;
     g_menuOpen = false;
@@ -1431,7 +1449,7 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
         u64 secs1000 = osGetTime() - t0;
         if (secs1000 > 0 && blocks % 4 == 0)
         {
-            LightLock_Lock(&g_lock);
+            GLOCK();
             const bool de = g_lang == LANG_DE;
             snprintf(g_xferInfo, sizeof(g_xferInfo), "%s %lu KB/s, %s %lu KB/s, LZ4 %s", T(S_XFER_WIFI),
                      (unsigned long)(wire / secs1000), T(S_XFER_DATA), (unsigned long)(sent / secs1000),
@@ -1445,7 +1463,7 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
             double lz = g_statPackTicks ? g_statPackBytes / (g_statPackTicks / (double)SYSCLOCK_ARM11) / 1048576.0 : 0;
             snprintf(g_xferInfo2, sizeof(g_xferInfo2), "%s %s %u%% %s %u%%  SD %.1f LZ4 %.1f", T(S_XFER_WAIT),
                      de ? "Leser" : "reader", wPct > 100 ? 100 : wPct, T(S_XFER_WIFI), fPct > 100 ? 100 : fPct, sd, lz);
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
         }
     }
     g_streamStop = true;
@@ -1756,7 +1774,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (*ci < 0) return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
         u8* out = evbuf[*ci];
         const u8 me = (u8)(1u << *ci);
-        LightLock_Lock(&g_lock);
+        GLOCK();
         bool have = (g_haveEvent & me) != 0;
         uint32_t used = 0;
         if (have)
@@ -1821,7 +1839,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             }
             have = true;
         }
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         if (!have) return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
         return sendResponse(fd, h, LINK_OK, out, used);
     }
@@ -1853,7 +1871,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             q = nl + 1;
         }
         if (count < 3) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
-        LightLock_Lock(&g_lock);
+        GLOCK();
         g_askLineCount = 0;
         for (int i = 0; i < count - 2 && g_askLineCount < ASK_LINES; i++)
         {
@@ -1876,7 +1894,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         g_askId = id;
         g_askClient = *ci < 0 ? CI(g_client) : *ci;
         g_askActive = true;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
@@ -1912,7 +1930,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         text[n] = 0;
         char* nl = strchr(text, '\n');
         if (nl) *nl = 0;
-        LightLock_Lock(&g_lock);
+        GLOCK();
         if (g_bakWaiting && strcmp(text, g_bakRom) == 0)
         {
             g_bakToken = token;
@@ -1928,7 +1946,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             g_bakCursor = 0;
             g_bakWaiting = false;
         }
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
@@ -1947,18 +1965,18 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             bool take = name[0] && (!g_gameStarted || !g_tcpConnected);
             if (!take)
             {
-                LightLock_Lock(&g_lock);
+                GLOCK();
                 SavedGame* sg = &g_saved[*ci];
                 if (flags & LINK_SESSION_LAUNCH_DONE) sg->pending = false;
                 sg->started = name[0] != 0;
                 if (name[0]) sg->pending = false;
                 snprintf(sg->game, sizeof(sg->game), "%s", name);
-                LightLock_Unlock(&g_lock);
+                GUNLOCK();
                 return sendResponse(fd, h, LINK_OK, NULL, 0);
             }
             switchActive(CLIENT_OF(*ci));
         }
-        LightLock_Lock(&g_lock);
+        GLOCK();
         if (flags & LINK_SESSION_LAUNCH_DONE) g_launchPending = false;
         if (name[0])
         {
@@ -1979,7 +1997,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             g_sessionEnded = true;
             g_lastVideoTime = 0;   /* its last picture is not shown again */
         }
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
@@ -2035,13 +2053,13 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (t.sndbuf) { int b = (int)oldBuf; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &b, sizeof(b)); }
         if (!okSend) return false;
 
-        LightLock_Lock(&g_lock);
+        GLOCK();
         snprintf(g_xferInfo, sizeof(g_xferInfo), "Speedtest: %lu KB/s (%luK/%luK%s)",
                  ms ? (unsigned long)(total / ms) : 0, (unsigned long)((t.sndbuf ? t.sndbuf : oldBuf) / 1024),
                  (unsigned long)((t.piece ? t.piece : oldPiece) / 1024), blocking ? ", blockierend" : "");
         snprintf(g_xferInfo2, sizeof(g_xferInfo2), "Wartet: WLAN-Puffer voll %lu%%",
                  ms ? (unsigned long)(g_statSendSleeps * g_sendSleepUs / 10 / ms) : 0);
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return true;
     }
 
@@ -2424,7 +2442,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
     case LINK_CMD_GETSTATS:
     {
         char txt[384];
-        LightLock_Lock(&g_lock);
+        GLOCK();
         snprintf(txt, sizeof(txt), "%s | %s | Puffer %luK, Stueck %luK, Pause %luus%s | Fuellbereich nicht gelesen: %lu MB"
                  " | Upload: %lu KB, Empfang %lu ms, SD %lu ms",
                  g_xferInfo, g_xferInfo2, (unsigned long)(g_sendBuf / 1024),
@@ -2433,7 +2451,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                  (unsigned long)(g_upBytes / 1024), (unsigned long)(g_upRecvTicks * 1000 / SYSCLOCK_ARM11),
                  (unsigned long)(g_upSdTicks * 1000 / SYSCLOCK_ARM11));
         g_upBytes = g_upRecvTicks = g_upSdTicks = 0;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return sendResponse(fd, h, LINK_OK, txt, (uint32_t)strlen(txt));
     }
 
@@ -2535,10 +2553,10 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!buf) return sendResponse(fd, h, LINK_ERR_IO, NULL, 0);
         memcpy(buf, payload, h->len);
         buf[h->len] = '\0';
-        LightLock_Lock(&g_lock);
+        GLOCK();
         free(g_libPending);
         g_libPending = buf;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         bool ok = sendResponse(fd, h, LINK_OK, NULL, 0);
         readInstalled();   /* here, not in the main loop; the list shows meanwhile */
         return ok;
@@ -2548,9 +2566,9 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
     {
         /* the folder the list on the 3DS shows, and its .nds files with sizes */
         char dir[128];
-        LightLock_Lock(&g_lock);
+        GLOCK();
         snprintf(dir, sizeof(dir), "%s", g_romDir);
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         uint16_t dirLen = (uint16_t)strlen(dir);
         memcpy(g_outbuf, &dirLen, 2);
         memcpy(g_outbuf + 2, dir, dirLen);
@@ -2588,7 +2606,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!buf) return sendResponse(fd, h, LINK_ERR_IO, NULL, 0);
         memcpy(buf, payload, h->len);
         buf[h->len] = '\0';
-        LightLock_Lock(&g_lock);
+        GLOCK();
         free(g_onPcBuf);
         g_onPcBuf = buf;
         g_onPcCount = 0;
@@ -2601,7 +2619,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             p = nl + 1;
         }
         g_onPcVersion++;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
@@ -2611,9 +2629,9 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         char dir[LINK_MAX_PATH + 8];
         if (h->len == 0 || !makeSdPath(dir, sizeof(dir), (const char*)payload, h->len))
         {
-            LightLock_Lock(&g_lock);
+            GLOCK();
             snprintf(dir, sizeof(dir), "sdmc:%.100s/saves", g_romDir);
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
         }
         char tpath[LINK_MAX_PATH + 40];
         snprintf(tpath, sizeof(tpath), "%s/3DS-Link-sdtest.bin", dir);
@@ -2743,7 +2761,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         name[nl] = 0;
         for (char* c = name; *c; c++) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
 
-        LightLock_Lock(&g_lock);
+        GLOCK();
         u32 state = LINK_ACT_ASKING;
         int i = findPc(id);
         if (i >= 0)
@@ -2782,7 +2800,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         for (int k = 0; k < g_pcCount; k++)
             if (g_pcs[k].state == PC_FOREIGN) { memcpy(o + used, g_pcs[k].id, 16); used += 16; count++; }
         memcpy(o + countAt, &count, 2);
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         return sendResponse(fd, h, LINK_OK, o, used);
     }
 
@@ -2898,9 +2916,9 @@ static void serverThread(void* arg)
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
         }
 
-        LightLock_Lock(&g_lock);
+        GLOCK();
         snprintf(g_peerName, sizeof(g_peerName), "%s", inet_ntoa(peer.sin_addr));
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
         g_slotFd[slot] = fd;
         int ci = -1;
 
@@ -4055,9 +4073,9 @@ static void inputThread(void* arg)
         else if (capture)
         {
             g_inputStage = "status lock";
-            LightLock_Lock(&g_lock);
+            GLOCK();
             g_menuKeys |= down;
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
         }
         /* while a list, the menu or a question is shown, the game gets no input */
         u32 gameKeys = capture ? 0 : held;
@@ -4212,14 +4230,14 @@ static void inputThread(void* arg)
         }
 
         g_inputStage = "menu keys lock";
-        LightLock_Lock(&g_lock);
+        GLOCK();
         g_input.keys = held;
         g_input.touch = touch;
         g_input.dsTouch = dsTouch;
         g_input.dsX = dsX;
         g_input.dsY = dsY;
         g_input.haveUdpPeer = havePeer;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
 
         /* every millisecond: a press goes out at most 1 ms after the 3DS saw it */
         u64 el = osGetTime() - start;
@@ -4896,9 +4914,9 @@ static void playLogTick(bool on, u64 gameTid)
         }
     }
     if (!ok) g_playLogFailed |= playKind(want ? want : was);
-    LightLock_Lock(&g_lock);
+    GLOCK();
     snprintf(g_statusText, sizeof(g_statusText), "%s", T(ok ? S_PL_OK : S_PL_FAIL));
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
     saveConfig();
     playHistoryDump(ok ? "after a note" : "a note did not match");
 }
@@ -5582,11 +5600,11 @@ static void archiveThread(void* arg)
     u64 t1 = osGetTime();
     /* the entries are what counts: said now, the system data goes on quietly */
     g_arcHistBusy = false;
-    LightLock_Lock(&g_lock);
+    GLOCK();
     if (added > 0) snprintf(g_statusText, sizeof(g_statusText), T(S_ARC_OK), added);
     else if (added < 0) snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_FAIL));
     else snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_ARC_SAME));
-    LightLock_Unlock(&g_lock);
+    GUNLOCK();
     if (!onlyHistory && archiveFullDue())
     {
         /* first the start: an emulator connected for 3 s (it has sent its list), at most 15 s */
@@ -5834,6 +5852,12 @@ int main(int argc, char** argv)
             playCheckLog("main loop stood still %lu ms at: %s\n", (unsigned long)(osGetTime() - g_stallFrom), g_stallStage);
             g_stallStage = NULL;
         }
+        if (g_lockWaitLine)
+        {
+            playCheckLog("waited %lu ms for the lock at line %d (held from line %d)\n", (unsigned long)g_lockWaitMs,
+                         g_lockWaitLine, g_lockWaitHeldAt);
+            g_lockWaitLine = 0;
+        }
         if (g_inStallStage && osGetTime() - g_inputBeat < 100)
         {
             playCheckLog("input thread stood still %lu ms at: %s\n", (unsigned long)(g_inputBeat - g_inStallFrom), g_inStallStage);
@@ -5844,9 +5868,9 @@ int main(int argc, char** argv)
             if (firstRound) { firstRound = false; playCheckLog("start: main loop %lu ms after the app started\n", (unsigned long)(osGetTime() - g_appStart)); }
         }
         InputState in;
-        LightLock_Lock(&g_lock);
+        GLOCK();
         in = g_input;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
 
         if (g_clientChanged)
         {
@@ -5875,10 +5899,10 @@ int main(int argc, char** argv)
                 instSeen = g_instGen;
                 markInstalled();
             }
-            LightLock_Lock(&g_lock);
+            GLOCK();
             char* lib = g_libPending;
             g_libPending = NULL;
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
             if (lib)
             {
                 char keep[LINK_MAX_PATH] = "";
@@ -6114,7 +6138,7 @@ int main(int argc, char** argv)
             {
                 lastCheck = tnow;
                 u64 tid = 0;
-                LightLock_Lock(&g_lock);
+                GLOCK();
                 if (g_playLog && g_connected[CI(g_client)] && g_gameStarted && !g_launchPending)
                 {
                     /* the game the emulator says it runs; older Azahar-Links: by its name */
@@ -6124,19 +6148,19 @@ int main(int argc, char** argv)
                             if (g_lib[i].tid && strcmp(g_lib[i].name, g_currentGame) == 0) { tid = g_lib[i].tid; break; }
                     if (tid && (g_playLogFailed & playKind(tid))) tid = 0;
                 }
-                LightLock_Unlock(&g_lock);
+                GUNLOCK();
                 playLogWant(tid);
             }
         }
 
         /* ---------------- user interface ---------------- */
         u32 mk;
-        LightLock_Lock(&g_lock);
+        GLOCK();
         mk = g_menuKeys;
         g_menuKeys = 0;
         bool confirm = g_confirmPress;
         g_confirmPress = false;
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
 
         /* news from melonDS about the running game */
         if (g_sessionNew)
@@ -6342,23 +6366,23 @@ int main(int argc, char** argv)
         {
             if (mk & (KEY_A | KEY_B))
             {
-                LightLock_Lock(&g_lock);
+                GLOCK();
                 g_answerId = g_askId;
                 g_answerChoice = (mk & KEY_A) ? 0 : 1;
                 g_haveAnswer = (u8)(1u << g_askClient);
                 g_askActive = false;
-                LightLock_Unlock(&g_lock);
+                GUNLOCK();
             }
         }
         else if (localAsk == LA_NEWPC && (mk & (KEY_A | KEY_B | KEY_X)))
         {
             /* a new PC: A mine, B someone else's, X ask later (not again in this run) */
-            LightLock_Lock(&g_lock);
+            GLOCK();
             if (mk & KEY_A) setPcState(g_pcAskId, g_pcAskName, PC_MINE);
             else if (mk & KEY_B) setPcState(g_pcAskId, g_pcAskName, PC_FOREIGN);
             else if (g_pcLaterCount < 8) snprintf(g_pcLater[g_pcLaterCount++], 17, "%s", g_pcAskId);
             g_pcAskPending = false;
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
             g_localAsk = LA_NONE;
         }
         else if (localAsk != LA_NONE && localAsk != LA_NEWPC && (mk || confirm))
@@ -6374,9 +6398,9 @@ int main(int argc, char** argv)
                 case LA_PCDEL:
                     if (yes && g_pcDelIdx >= 0 && g_pcDelIdx < g_pcCount)
                     {
-                        LightLock_Lock(&g_lock);
+                        GLOCK();
                         deletePcData(g_pcDelIdx);
-                        LightLock_Unlock(&g_lock);
+                        GUNLOCK();
                     }
                     g_pcDelIdx = -1;
                     break;
@@ -6391,10 +6415,10 @@ int main(int argc, char** argv)
                 case LA_STOP:
                     if (yes)
                     {
-                        LightLock_Lock(&g_lock);
+                        GLOCK();
                         g_haveStopEv |= ACTIVE_BIT;
                         snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_STOPPING));
-                        LightLock_Unlock(&g_lock);
+                        GUNLOCK();
                         g_linkMenuOpen = false;
                     }
                     break;
@@ -6404,10 +6428,10 @@ int main(int argc, char** argv)
                 case LA_RESTORE:
                     if (yes)
                     {
-                        LightLock_Lock(&g_lock);
+                        GLOCK();
                         g_haveRestoreEv |= (u8)(1u << g_bakClient);
                         snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_RESTORING));
-                        LightLock_Unlock(&g_lock);
+                        GUNLOCK();
                         g_bakOpen = false;
                         if (!g_gameStarted) g_menuOpen = true;
                     }
@@ -6468,10 +6492,10 @@ int main(int argc, char** argv)
                     saveConfig();
                     break;
                 case MI_SHOT:
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     g_haveShot |= ACTIVE_BIT;
                     snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_SHOT_REQ));
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                     CLOSE_MENU();
                     break;
                 case MI_LANG:
@@ -6484,7 +6508,7 @@ int main(int argc, char** argv)
                 case MI_CLOCK: g_linkMenuOpen = false; g_clockOpen = true; clockCursor = 0; break;
                 case MI_PLAYLOG: g_linkMenuOpen = false; g_timeOpen = true; timeCursor = 0; break;
                 case MI_BACKUPS:
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     if (bakLib >= 0) snprintf(g_bakRom, sizeof(g_bakRom), "%s", g_lib[bakLib].path);
                     else snprintf(g_bakRom, sizeof(g_bakRom), "%.100s/%.150s", g_romDir, g_games[bakGame]);
                     g_bakCount = 0;
@@ -6492,7 +6516,7 @@ int main(int argc, char** argv)
                     g_bakWaiting = true;
                     g_bakClient = bakLib >= 0 ? 1 : 0;   /* 3DS tab: Azahar, else melonDS */
                     g_haveBakReqEv = (u8)(1u << g_bakClient);
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                     g_linkMenuOpen = false;
                     g_bakOpen = true;
                     break;
@@ -6523,15 +6547,15 @@ int main(int argc, char** argv)
             {
                 if (g_saveWriting)
                 {
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_D_SAVING));
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                 }
                 else if (!clockAction(cl[clockCursor]))
                 {
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_C_NOCHANGE));
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                 }
             }
         }
@@ -6548,10 +6572,10 @@ int main(int argc, char** argv)
                 if (timeCursor == 0) { g_copyToPc = !g_copyToPc; saveConfig(); }
                 else
                 {
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     KnownPc* p = &g_pcs[timeCursor - 1];
                     setPcState(p->id, NULL, p->state == PC_MINE ? PC_FOREIGN : PC_MINE);
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                 }
             }
             else if ((mk & KEY_X) && timeCursor >= 1)
@@ -6562,7 +6586,7 @@ int main(int argc, char** argv)
         }
         else if (g_bakOpen && mk)
         {
-            LightLock_Lock(&g_lock);
+            GLOCK();
             if (g_bakCount > 0)
             {
                 if (mk & (KEY_DUP | KEY_CPAD_UP)) g_bakCursor = (g_bakCursor + g_bakCount - 1) % g_bakCount;
@@ -6570,7 +6594,7 @@ int main(int argc, char** argv)
             }
             bool pick = (mk & KEY_A) && g_bakCount > 0 && !g_bakWaiting;
             if (pick) g_restoreIdx = g_bakCursor;
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
             if (pick) g_localAsk = LA_RESTORE;
             else if (mk & KEY_B) { g_bakOpen = false; g_bakWaiting = false; g_linkMenuOpen = true; }
         }
@@ -6612,9 +6636,9 @@ int main(int argc, char** argv)
             }
             if (g_tab == 1 && (mk & KEY_Y) && g_connected[1])
             {
-                LightLock_Lock(&g_lock);
+                GLOCK();
                 g_haveLibReqEv |= (1u << 1);   /* Azahar sends its list again */
-                LightLock_Unlock(&g_lock);
+                GUNLOCK();
             }
             if ((mk & KEY_A) && listCount > 0)
             {
@@ -6629,9 +6653,9 @@ int main(int argc, char** argv)
                 bool otherRuns = false;   /* the game runs in the emulator of this tab (not active) */
                 if ((g_tab == 1) != native)
                 {
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     otherRuns = g_saved[g_tab].started && strcmp(base, g_saved[g_tab].game) == 0;
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                 }
                 if (!g_connected[g_tab])
                 {
@@ -6672,7 +6696,7 @@ int main(int argc, char** argv)
         STAGE("top screen text");
         /* ---------------- top screen ---------------- */
         char status[128], game[128], xi[64], xi2[64];
-        LightLock_Lock(&g_lock);
+        GLOCK();
         /* while the Activity Log is being archived, the line says so (unless something
            more important is shown) */
         snprintf(status, sizeof(status), "%s", g_statusText[0] || !g_arcBusy ? g_statusText : T(S_ARC_BUSY));
@@ -6689,7 +6713,7 @@ int main(int argc, char** argv)
         snprintf(game, sizeof(game), "%s", g_currentGame);
         snprintf(xi, sizeof(xi), "%s", g_xferInfo);
         snprintf(xi2, sizeof(xi2), "%s", g_xferInfo2);
-        LightLock_Unlock(&g_lock);
+        GUNLOCK();
 
         {
             /* battery and WiFi top right (setting) */
@@ -6759,12 +6783,12 @@ int main(int argc, char** argv)
             if (askActive)
             {
                 /* a question from melonDS */
-                LightLock_Lock(&g_lock);
+                GLOCK();
                 count = g_askLineCount;
                 memcpy(lines, g_askLines, sizeof(lines));
                 snprintf(a, sizeof(a), "%s", g_askA);
                 snprintf(b, sizeof(b), "%s", g_askB);
-                LightLock_Unlock(&g_lock);
+                GUNLOCK();
             }
             else
             {
@@ -6800,10 +6824,10 @@ int main(int argc, char** argv)
                     snprintf(b, sizeof(b), "%s", T(S_D_BACK));
                     break;
                 case LA_RESTORE:
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     snprintf(lines[count++], 52, "%s", T(S_D_RESTORE_T));
                     snprintf(lines[count++], 52, "%.49s", g_restoreIdx < g_bakCount ? g_bakLines[g_restoreIdx] : "");
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                     snprintf(lines[count++], 52, "%.49s", T(S_D_RESTORE_1));
                     if (g_gameStarted) snprintf(lines[count++], 52, "%.49s", T(S_D_RESTORE_2));
                     snprintf(a, sizeof(a), "%s", T(S_D_RESTORE_A));
@@ -6812,9 +6836,9 @@ int main(int argc, char** argv)
                 case LA_NEWPC:
                 {
                     char nm[60];
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     utf8ToCp437(nm, sizeof(nm), g_pcAskName);
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                     snprintf(lines[count++], 52, T(S_D_NEWPC_T), nm);
                     snprintf(lines[count++], 52, "%.49s", T(S_D_NEWPC_1));
                     snprintf(a, sizeof(a), "%s", T(S_D_NEWPC_A));
@@ -6824,9 +6848,9 @@ int main(int argc, char** argv)
                 case LA_PCDEL:
                 {
                     char nm[60];
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     utf8ToCp437(nm, sizeof(nm), g_pcDelIdx >= 0 && g_pcDelIdx < g_pcCount ? g_pcs[g_pcDelIdx].name : "");
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                     snprintf(lines[count++], 52, "%s", T(S_D_PCDEL_T));
                     snprintf(lines[count++], 52, T(S_D_PCDEL_1), nm);
                     snprintf(a, sizeof(a), "%s", T(S_D_PCDEL_A));
@@ -6969,10 +6993,10 @@ int main(int argc, char** argv)
                 else
                 {
                     char nm[60];
-                    LightLock_Lock(&g_lock);
+                    GLOCK();
                     utf8ToCp437(nm, sizeof(nm), g_pcs[r - 1].name);
                     bool mine = g_pcs[r - 1].state == PC_MINE;
-                    LightLock_Unlock(&g_lock);
+                    GUNLOCK();
                     snprintf(label, sizeof(label), "%.26s: %s", nm, T(mine ? S_T_MINE : S_T_FOREIGN));
                 }
                 if (r == 1) { setLine(row++, ""); setLine(row++, "\x1b[36m%s", T(S_T_PCS)); }
@@ -6986,7 +7010,7 @@ int main(int argc, char** argv)
         else if (g_bakOpen)
         {
             char nm[300];
-            LightLock_Lock(&g_lock);
+            GLOCK();
             const char* file = strrchr(g_bakRom, '/');
             utf8ToCp437(nm, sizeof(nm), file ? file + 1 : g_bakRom);
             if (strlen(nm) > 4) nm[strlen(nm) - 4] = 0;
@@ -7000,7 +7024,7 @@ int main(int argc, char** argv)
                 else if (r < g_bakCount) setLine(row, "  %-46.46s", g_bakLines[r]);
                 else setLine(row, "");
             }
-            LightLock_Unlock(&g_lock);
+            GUNLOCK();
             setLine(25, "");
             setLine(26, "\x1b[90m%s", T(S_B_HINT));
         }
@@ -7035,9 +7059,9 @@ int main(int argc, char** argv)
                         size_t n0 = strlen(name);
                         if (n0 > 4 && strcasecmp(name + n0 - 4, ".nds") == 0) name[n0 - 4] = '\0';
                         fav = isFav(g_games[i]);
-                        LightLock_Lock(&g_lock);
+                        GLOCK();
                         mark = isOnPcLocked(g_games[i]);
-                        LightLock_Unlock(&g_lock);
+                        GUNLOCK();
                         markText = " PC";
                     }
                     size_t n = strlen(name);
