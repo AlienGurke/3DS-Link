@@ -3867,6 +3867,9 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
 static u8 g_vring[VRING][VSLOT];
 static u16 g_vringLen[VRING];
 static volatile u32 g_vringHead = 0, g_vringTail = 0;   /* written by receiver / decoder */
+/* receiver -> decoder: packets are in the ring. The decoder used to look every 1 ms - up to
+   1 ms more delay per picture, and 1000 wake-ups a second even with nothing coming */
+static LightEvent g_vringEvent;
 
 static void videoRecvThread(void* arg)
 {
@@ -3885,6 +3888,7 @@ static void videoRecvThread(void* arg)
            if packets keep coming (they wait in the buffer or get resent) */
         if (g_bulkActive) { svcSleepThread(20000000); continue; }
         int got = 0;
+        bool pushed = false;
         while (got < 64)
         {
             u32 head = g_vringHead;
@@ -3968,7 +3972,9 @@ static void videoRecvThread(void* arg)
             if (full) { g_vidOverruns++; continue; }   /* the decoder is far behind */
             g_vringLen[head] = (u16)n;
             __atomic_store_n(&g_vringHead, next, __ATOMIC_RELEASE);
+            pushed = true;
         }
+        if (pushed) LightEvent_Signal(&g_vringEvent);   /* the decoder at once, not at its next look */
         /* nothing (more) there: sleep in our own thread (never block inside the
            shared socket service, see sendAll). 0.5 ms while pictures come (within the last
            second), else 5 ms: each look is a question to the socket service, which all the
@@ -4147,7 +4153,10 @@ static void videoThread(void* arg)
                 g_tfOpen = false;
                 g_tfLastPresent = osGetTime();
             }
-            svcSleepThread(g_bulkActive ? 20000000 : 1000000);   /* 20 ms / 1 ms */
+            /* woken by the receiver as soon as packets are there; the 5 ms only for the
+               safety net above (big transfer: the receiver stands still anyway) */
+            if (g_bulkActive) svcSleepThread(20000000);
+            else LightEvent_WaitTimeout(&g_vringEvent, 5000000);
             continue;
         }
         if ((size_t)n < sizeof(LinkFramePacket)) continue;
@@ -6105,6 +6114,7 @@ int main(int argc, char** argv)
     g_udpFd = openUdpSocket(LINK_UDP_PORT, 0);
     markInputPriority(g_udpFd);
     g_videoFd = openUdpSocket(LINK_VIDEO_PORT, 128 * 1024);   /* room for bursts of tile packets */
+    LightEvent_Init(&g_vringEvent, RESET_ONESHOT);
 
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
