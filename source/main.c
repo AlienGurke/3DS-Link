@@ -42,7 +42,37 @@ static LightLock g_lock;
    different service - and while ptm was busy writing its log, the closed sessions piled up
    in the service manager. The 3DS crashed after the app ended (in sm, or the HOME Menu). */
 static bool g_svcAm = false, g_svcCfg = false, g_svcPtmSysm = false, g_svcMcu = false, g_svcPtmu = false, g_svcAc = false;
-static Handle g_ptmPlayH = 0, g_ptmSysmH = 0, g_ptmUH = 0;   /* own sessions for the raw commands */
+/* While the HOME Menu is in front (or the 3DS sleeps) the app holds none of these sessions:
+   the HOME Menu needs the same services, and their number of sessions is small. g_svcLock
+   (recursive) around every use; suspending waits until a question in progress is answered. */
+static RecursiveLock g_svcLock;
+#define SVC_BEGIN() RecursiveLock_Lock(&g_svcLock)
+#define SVC_END() RecursiveLock_Unlock(&g_svcLock)
+
+static void svcOpenAll(void)
+{
+    SVC_BEGIN();
+    if (!g_svcAm) g_svcAm = R_SUCCEEDED(amInit());
+    if (!g_svcCfg) g_svcCfg = R_SUCCEEDED(cfguInit());
+    if (!g_svcPtmSysm) g_svcPtmSysm = R_SUCCEEDED(ptmSysmInit());
+    if (!g_svcMcu) g_svcMcu = R_SUCCEEDED(mcuHwcInit());
+    if (!g_svcPtmu) g_svcPtmu = R_SUCCEEDED(ptmuInit());
+    if (!g_svcAc) g_svcAc = R_SUCCEEDED(acInit());
+    SVC_END();
+}
+
+static void svcCloseAll(void)
+{
+    SVC_BEGIN();
+    if (g_svcAc) acExit();
+    if (g_svcPtmu) ptmuExit();
+    if (g_svcMcu) mcuHwcExit();
+    if (g_svcPtmSysm) ptmSysmExit();
+    if (g_svcCfg) cfguExit();
+    if (g_svcAm) amExit();
+    g_svcAc = g_svcPtmu = g_svcMcu = g_svcPtmSysm = g_svcCfg = g_svcAm = false;
+    SVC_END();
+}
 static volatile bool g_suspended = false;   /* in the HOME Menu or asleep: background work waits */
 static u64 g_appStart = 0;   /* when the app started (osGetTime) */
 static volatile bool g_arcHurry = false;    /* the app ends: no waiting, no system data */
@@ -1110,6 +1140,7 @@ static void readInstalled(void)
     static u64 ids[1024];
     int n = 0;
     bool ok = false;
+    SVC_BEGIN();
     if (g_svcAm)
     {
         const FS_MediaType media[2] = { MEDIATYPE_SD, MEDIATYPE_GAME_CARD };
@@ -1123,6 +1154,7 @@ static void readInstalled(void)
             n += (int)read;
         }
     }
+    SVC_END();
     GLOCK();
     memcpy(g_instIds, ids, sizeof(u64) * (size_t)n);
     g_instCount = ok ? n : -1;
@@ -2083,18 +2115,22 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
            reads it, and config block 0x30002 */
         u64 t[6] = { osGetTime(), LINK_TIME_UNKNOWN, LINK_TIME_UNKNOWN, LINK_TIME_UNKNOWN, LINK_TIME_UNKNOWN,
                      (u64)g_ownJump };
+        SVC_BEGIN();
         if (g_svcCfg)
         {
             u64 v = 0;
             if (R_SUCCEEDED(CFGU_GetConfigInfoBlk2(8, 0x00030001, &v))) t[1] = v;
             if (R_SUCCEEDED(CFG_GetConfigInfoBlk8(8, 0x00030002, &v))) t[4] = v;
         }
+        SVC_END();
         if (!readRawRtc(&t[2])) t[2] = LINK_TIME_UNKNOWN;
+        SVC_BEGIN();
         if (g_svcPtmSysm)
         {
             s64 y2k = 0;
             if (R_SUCCEEDED(PTMSYSM_GetRtcTime(&y2k))) t[3] = (u64)(y2k + 3155673600000LL);   /* 1900 -> 2000 */
         }
+        SVC_END();
         size_t n = sizeof(t);
         return sendResponse(fd, h, LINK_OK, t, n);
     }
@@ -2408,6 +2444,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
     {
         /* installed titles (SD card) and the game card, e.g. to find a game's save */
         size_t used = 0;
+        SVC_BEGIN();
         if (g_svcAm)
         {
             const FS_MediaType media[2] = { MEDIATYPE_SD, MEDIATYPE_GAME_CARD };
@@ -2422,6 +2459,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 used += 4 + (size_t)read * 8;
             }
         }
+        SVC_END();
         return sendResponse(fd, h, used ? LINK_OK : LINK_ERR_IO, g_outbuf, (uint32_t)used);
     }
 
@@ -4471,11 +4509,16 @@ static void aptHookFunc(APT_HookType hook, void* param)
         g_suspended = true;   /* the HOME Menu has the system now: background work waits */
         setTopBacklight(true);
         setBottomBacklight(true);
+        if (hook == APTHOOK_ONSUSPEND) svcCloseAll();   /* its sessions free for the HOME Menu */
     }
     else if (hook == APTHOOK_ONRESTORE)
+    {
+        svcOpenAll();
         g_suspended = false;
+    }
     else if (hook == APTHOOK_ONSLEEP)
     {
+        svcCloseAll();
         g_suspended = true;
         /* closed: tell melonDS right away (it pauses), before the WiFi goes */
         g_lidClosed = true;
@@ -4486,6 +4529,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
         /* the WiFi needs a few seconds to come back; the main loop then makes
            the sockets anew (and restarts the socket service if needed) */
         g_lidClosed = false;
+        svcOpenAll();
         g_suspended = false;
         g_wakeConnectGen = g_connectGen;
         g_wokeUp = true;
@@ -4618,10 +4662,12 @@ static bool readRawRtc(u64* ms)
 {
     u8 r[7];
     bool ok = false;
+    SVC_BEGIN();
     if (g_svcMcu)
     {
         ok = R_SUCCEEDED(MCUHWC_ReadRegister(0x30, r, sizeof(r)));
     }
+    SVC_END();
     if (!ok) return false;
 #define BCD(x) (((x) >> 4) * 10 + ((x) & 15))
     const int sec = BCD(r[0] & 0x7F), min = BCD(r[1] & 0x7F), hour = BCD(r[2] & 0x3F);
@@ -4661,6 +4707,7 @@ static bool shiftRawRtc(s64 seconds)
     const int rest = (int)(t % 86400);
     u8 r[7];
     bool ok = false;
+    SVC_BEGIN();
     if (g_svcMcu)
     {
         if (R_SUCCEEDED(MCUHWC_ReadRegister(0x30, r, sizeof(r))))   /* keeps byte 3 */
@@ -4676,6 +4723,7 @@ static bool shiftRawRtc(s64 seconds)
             ok = R_SUCCEEDED(MCUHWC_WriteRegister(0x30, r, sizeof(r)));
         }
     }
+    SVC_END();
     return ok;
 }
 
@@ -4775,15 +4823,18 @@ typedef struct { u32 tidHigh, tidLow, info; } PlayEntry;
 /* reading: "ptm:play" (or ptm:sysm, which has the same reading commands) */
 static Result playService(Handle* h)
 {
-    *h = g_ptmPlayH;   /* opened once in main */
-    return g_ptmPlayH ? 0 : -1;
+    /* ptm:sysm has the same reading commands: no session of its own (see g_svcLock) */
+    if (!g_svcPtmSysm) return -1;
+    *h = *ptmSysmGetSessionHandle();
+    return 0;
 }
 
 static Result playHistoryRead(s32 start, s32 count, PlayEntry* out)
 {
     Handle h;
+    SVC_BEGIN();
     Result r = playService(&h);
-    if (R_FAILED(r)) return r;
+    if (R_FAILED(r)) { SVC_END(); return r; }
     u32* cmd = getThreadCommandBuffer();
     cmd[0] = IPC_MakeHeader(0x807, 2, 2);
     cmd[1] = (u32)start;
@@ -4795,19 +4846,22 @@ static Result playHistoryRead(s32 start, s32 count, PlayEntry* out)
 #endif
     r = svcSendSyncRequest(h);
     if (R_SUCCEEDED(r)) r = (Result)cmd[1];
+    SVC_END();
     return r;
 }
 
 static Result playHistoryWord(u32 header, s32* out)
 {
     Handle h;
+    SVC_BEGIN();
     Result r = playService(&h);
-    if (R_FAILED(r)) return r;
+    if (R_FAILED(r)) { SVC_END(); return r; }
     u32* cmd = getThreadCommandBuffer();
     cmd[0] = header;
     r = svcSendSyncRequest(h);
     if (R_SUCCEEDED(r)) r = (Result)cmd[1];
     if (R_SUCCEEDED(r)) *out = (s32)cmd[2];
+    SVC_END();
     return r;
 }
 
@@ -4815,8 +4869,9 @@ static u32 nowMinutes2000(void) { return (u32)((osGetTime() - 3155673600000ULL) 
 
 static Result playNotify(u32 type, u64 tid, u64 msSince2000)
 {
-    Handle h = g_ptmSysmH;   /* opened once in main */
-    if (!h) return -1;
+    SVC_BEGIN();
+    if (!g_svcPtmSysm) { SVC_END(); return -1; }
+    Handle h = *ptmSysmGetSessionHandle();
     Result r;
     u32* cmd = getThreadCommandBuffer();
     cmd[0] = IPC_MakeHeader(0x80E, 5, 0);   /* NotifyPlayEvent */
@@ -4827,6 +4882,7 @@ static Result playNotify(u32 type, u64 tid, u64 msSince2000)
     cmd[5] = (u32)(msSince2000 >> 32);
     r = svcSendSyncRequest(h);
     if (R_SUCCEEDED(r)) r = (Result)cmd[1];
+    SVC_END();
     return r;
 }
 
@@ -5455,8 +5511,9 @@ static int archiveSteps(void)
         return 0;
     }
     u32 from = have > 3 ? have - 3 : 0;
-    Handle h = g_ptmUH;   /* opened once in main */
-    if (!h) { free(out); playCheckLog("steps: no ptm:u\n"); return -1; }
+    SVC_BEGIN();
+    if (!g_svcPtmu) { SVC_END(); free(out); playCheckLog("steps: no ptm:u\n"); return -1; }
+    Handle h = *ptmuGetSessionHandle();
     static u16 v[24 * 30];
     u32 chunk = 30, asked = 0;
     Result r = 0;
@@ -5480,6 +5537,7 @@ static int archiveSteps(void)
         }
         d += n;
     }
+    SVC_END();
     if (R_FAILED(r)) playCheckLog("steps: PTM said %08lX\n", (unsigned long)r);
     u32 total = d;   /* days now known */
     int ret = -1;
@@ -5509,11 +5567,13 @@ static void archiveConsole(void)
     static const char* const models[] = { "3DS", "3DS XL", "New 3DS", "2DS", "New 3DS XL", "New 2DS XL" };
     u8 model = 0xFF;
     u64 hash = 0;
+    SVC_BEGIN();
     if (g_svcCfg)
     {
         CFGU_GetSystemModel(&model);
         CFGU_GenHashConsoleUnique(0x3D5A, &hash);   /* differs per console, says nothing else */
     }
+    SVC_END();
     f = fopen(ARC("console.txt"), "w");
     if (!f) return;
     const char* m = model < 6 ? models[model] : "?";
@@ -5539,12 +5599,14 @@ static void archiveInit(void)
             if (sscanf(line, "id=%llx", &id) == 1) break;
         fclose(f);
     }
+    SVC_BEGIN();
     if (id == 0 && g_svcCfg)
     {
         u64 hash = 0;
         CFGU_GenHashConsoleUnique(0x3D5A, &hash);
         id = hash;
     }
+    SVC_END();
     snprintf(g_arcName, sizeof(g_arcName), "3ds-%016llX", id);
     snprintf(g_arcDir, sizeof(g_arcDir), ARC_ROOT "/%s", g_arcName);
     mkdir(g_arcDir, 0777);
@@ -5680,16 +5742,20 @@ static void readConsoleState(bool battery)
     if (battery)
     {
         u8 pct = 255;
+        SVC_BEGIN();
         if (g_svcMcu)
         {
             if (R_FAILED(MCUHWC_GetBatteryLevel(&pct)) || pct > 100) pct = 255;
         }
+        SVC_END();
+        SVC_BEGIN();
         if (g_svcPtmu)
         {
             u8 charging = 0, level = 0;
             if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&charging))) g_charging = charging != 0;
             if (pct == 255 && R_SUCCEEDED(PTMU_GetBatteryLevel(&level)) && level <= 5) pct = level * 20;
         }
+        SVC_END();
         g_battery = pct;
     }
     u8 w = osGetWifiStrength();
@@ -5700,21 +5766,25 @@ static void readConsoleState(bool battery)
 static bool wifiConnected(void)
 {
     u32 st = 0;
+    SVC_BEGIN();
     if (g_svcAc)
     {
         Result r = ACU_GetWifiStatus(&st);
-        if (R_SUCCEEDED(r)) return st != 0;
+        if (R_SUCCEEDED(r)) { SVC_END(); return st != 0; }
     }
+    SVC_END();
     return osGetWifiStrength() > 0;
 }
 
 static bool readLidClosed(void)
 {
     u8 open = 1;
+    SVC_BEGIN();
     if (g_svcPtmu)
     {
         PTMU_GetShellState(&open);
     }
+    SVC_END();
     return open == 0;
 }
 
@@ -5766,17 +5836,9 @@ int main(int argc, char** argv)
     consoleInit(GFX_TOP, &top);
     osSetSpeedupEnable(true);
     irrstInit();   /* C-stick / ZL / ZR on New 3DS */
-    /* the system services, once for the whole run (see g_svcAm) */
-    g_svcAm = R_SUCCEEDED(amInit());
-    g_svcCfg = R_SUCCEEDED(cfguInit());
-    g_svcPtmSysm = R_SUCCEEDED(ptmSysmInit());
-    g_svcMcu = R_SUCCEEDED(mcuHwcInit());
-    g_svcPtmu = R_SUCCEEDED(ptmuInit());
-    g_svcAc = R_SUCCEEDED(acInit());
-    if (R_FAILED(srvGetServiceHandle(&g_ptmPlayH, "ptm:play"))) g_ptmPlayH = 0;
-    if (R_FAILED(srvGetServiceHandle(&g_ptmSysmH, "ptm:sysm"))) g_ptmSysmH = 0;
-    if (!g_ptmPlayH && g_ptmSysmH) g_ptmPlayH = g_ptmSysmH;   /* (same reading commands) */
-    if (R_FAILED(srvGetServiceHandle(&g_ptmUH, "ptm:u"))) g_ptmUH = 0;
+    /* the system services, held while the app is in front (see g_svcLock) */
+    RecursiveLock_Init(&g_svcLock);
+    svcOpenAll();
     LightLock_Init(&g_lock);
     LightLock_Init(&g_ackLock);
     LightLock_Init(&g_cmdLock);
@@ -6224,12 +6286,8 @@ int main(int argc, char** argv)
         STAGE("menus");
         if (aptCheckHomePressRejected())
         {
-            /* HOME: the 3DS Link menu; in it (or in one of its pages or a question): the
-               HOME Menu of the 3DS */
-            if (g_linkMenuOpen || g_clockOpen || g_timeOpen || g_bakOpen || askActive || localAsk != LA_NONE)
-                aptJumpToHomeMenu();
-            else
-                g_menuToggle = true;
+            /* HOME outside the menu: the 3DS Link menu (in it HOME goes to the system) */
+            g_menuToggle = true;
         }
         if (g_menuToggle)
         {
@@ -7126,6 +7184,15 @@ int main(int argc, char** argv)
         setLine(29, "\x1b[90m%s", isNew3DS && !native ? T(S_HINT_CSTICK) : "");
         setLine(30, "\x1b[90m%s", g_connected[0] || g_connected[1] ? "" : T(S_HINT_CONNECT));
 
+        /* HOME: in the 3DS Link menu (its pages, a question) the system's own way to the HOME
+           Menu, elsewhere the app's menu (refused by the system, seen with
+           aptCheckHomePressRejected). The jump itself was done by the app before - the HOME
+           Menu crashed after it (always at the same place) */
+        {
+            bool homeToSystem = g_linkMenuOpen || g_clockOpen || g_timeOpen || g_bakOpen ||
+                                g_askActive || g_localAsk != LA_NONE;
+            if (homeToSystem != aptIsHomeAllowed()) aptSetHomeAllowed(homeToSystem);
+        }
         STAGE("swap, vblank");
         gfxFlushBuffers();
         gfxSwapBuffers();
@@ -7180,17 +7247,7 @@ int main(int argc, char** argv)
     if (g_mvdReady) mvdstdExit();
     irrstExit();
     /* the system services last, after every thread has ended */
-    if (g_ptmUH) svcCloseHandle(g_ptmUH);
-    if (g_ptmPlayH && g_ptmPlayH != g_ptmSysmH) svcCloseHandle(g_ptmPlayH);
-    if (g_ptmSysmH) svcCloseHandle(g_ptmSysmH);
-    g_ptmUH = g_ptmPlayH = g_ptmSysmH = 0;
-    if (g_svcAc) acExit();
-    if (g_svcPtmu) ptmuExit();
-    if (g_svcMcu) mcuHwcExit();
-    if (g_svcPtmSysm) ptmSysmExit();
-    if (g_svcCfg) cfguExit();
-    if (g_svcAm) amExit();
-    g_svcAc = g_svcPtmu = g_svcMcu = g_svcPtmSysm = g_svcCfg = g_svcAm = false;
+    svcCloseAll();
     exitStep("services closed");
     setTopBacklight(true);
     setBottomBacklight(true);
