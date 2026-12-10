@@ -844,7 +844,8 @@ static volatile bool g_topWant = false;    /* asked for now (LINK_INPUT_TOP) */
    and whether type HALF is BC1 there (LINK_FRAME_BC1) */
 static u32 g_tileLayout = 0;
 static volatile bool g_tileBc1 = false;
-static bool g_topActive = false;           /* the top screen shows the game (not the text) */
+static bool g_topActive = false;
+static volatile bool g_topRefresh = false;   /* after HOME Menu / sleep: the top text anew (it stayed on "waiting" once) */           /* the top screen shows the game (not the text) */
 static volatile u16 g_h264Layout = 0;     /* LINK_FRAME_TOP / STEREO / NOBOTTOM of the frame */
 static volatile int g_rotIdx = 0;          /* the slot on the screen */
 static volatile u32 g_rotWritten = 0;      /* pictures decoded; picture n is in slot n % ROT_SLOTS */
@@ -3165,6 +3166,7 @@ static void serverThread(void* arg)
             if (h.cmd == LINK_CMD_HELLO && ci >= 0 && g_slotCi[slot] != ci)
             {
                 g_slotCi[slot] = ci;
+                playCheckLog("connection: slot %d greeted by %s\n", slot, ci == 1 ? "Azahar" : "melonDS");
                 /* the same emulator on another connection: that one is dead (it reconnected) */
                 LightLock_Lock(&g_slotLock);
                 for (int o = 0; o < SERVER_SLOTS; o++)
@@ -4672,6 +4674,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
     }
     else if (hook == APTHOOK_ONRESTORE)
     {
+        g_topRefresh = true;
         svcOpenAll();
         g_suspended = false;
     }
@@ -4689,6 +4692,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
            service and makes the sockets anew - only there (sockets made here, before the WiFi
            is back, went with that restart a moment later anyway) */
         g_lidClosed = false;
+        g_topRefresh = true;
         svcOpenAll();
         g_suspended = false;
         g_wakeConnectGen = g_connectGen;
@@ -6343,7 +6347,9 @@ int main(int argc, char** argv)
                         g_gameStarted;
             /* on once a picture with the top screen is there; stays on in between */
             bool active = g_topWant && !covered && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
-            if (active != g_topActive)
+            bool refresh = g_topRefresh;
+            g_topRefresh = false;
+            if (active != g_topActive || (refresh && !active))
             {
                 if (active)
                 {
