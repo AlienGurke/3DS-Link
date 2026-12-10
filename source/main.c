@@ -3430,7 +3430,9 @@ void link_test_on_present(const u16* img);   /* only for the PC simulation */
 #endif
 
 static u32 g_tileTs = 0;   /* the PC's time of the tile picture being received (0 = none) */
-static u64 rotDue(u32 ts, u64 now);
+static u64 rotDue(u32 ts, u64 now, bool odd);
+static u32 g_tpRepaired = 0;   /* the tile frame that needed packets rebuilt from parity (0 = none) */
+static u32 g_tfCur = 0;        /* the tile frame being put together */
 static void presentFrame(void)
 {
     /* into the same ring as the H.264 pictures: the main loop shows it when due */
@@ -3450,7 +3452,7 @@ static void presentFrame(void)
     /* the same picture again (refined, refreshed): at once, and it must not count as a
        delay of the WiFi in rotDue */
     static u32 lastTs = 0;
-    g_rotDue[slot] = g_tileTs && g_tileTs == lastTs ? now : rotDue(g_tileTs, now);
+    g_rotDue[slot] = g_tileTs && g_tileTs == lastTs ? now : rotDue(g_tileTs, now, g_tpRepaired && g_tpRepaired == g_tfCur);
     lastTs = g_tileTs;
     g_rotSrc[slot] = g_tileTs;
     __sync_synchronize();
@@ -3491,6 +3493,7 @@ static u8 g_h264Buf[H264_MAX_PARTS * LINK_H264_PART];
 static u8 g_h264Have[H264_MAX_PARTS];
 static u32 g_h264Frame = 0;
 static bool g_h264Open = false, g_h264Key = false;
+static bool g_h264FrameRepaired = false;   /* this frame needed packets rebuilt from parity */
 static volatile bool g_h264Broken = true;   /* waits for a key frame (asked for in the input packets) */
 static bool g_h264Clean = false;   /* a key frame was decoded since the decoder started */
 /* option: decode on after a lost frame (smoother; where it moved, the picture is slightly
@@ -3510,8 +3513,12 @@ static u32 g_h264Size = 0;
 
 /* When to show a picture the PC made at `ts` (its clock, ms) and that is decoded now. The
    delay from the PC to here varies (WiFi, decoding): each picture waits until the delay that
-   97 of 100 recent pictures had - then they come out as evenly as they were made. */
-static u64 rotDue(u32 ts, u64 now)
+   97 of 100 recent pictures had - then they come out as evenly as they were made.
+   `odd`: a key frame or a frame that needed packets rebuilt - always slower (a key frame is
+   several times bigger, about one every 2 s). Counted in, one of them in 64 pictures made
+   the 97 % mark, and every picture waited for it (15-25 ms). They are left out: such a
+   frame is simply shown when it is there, up to a refresh late. */
+static u64 rotDue(u32 ts, u64 now, bool odd)
 {
     static bool have = false;
     static u32 base;
@@ -3526,40 +3533,47 @@ static u64 rotDue(u32 ts, u64 now)
     bool restart = gen != g_paceGen;
     gen = g_paceGen;
     if (!have || restart || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
-    win[pos] = rel;
-    pos = (pos + 1) % 64;
-    if (n < 64) n++;
-    for (int i = 0; i < n; i++)   /* insertion sort, 64 values */
-    {
-        s32 v = win[i];
-        int j = i;
-        while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j--; }
-        tmp[j] = v;
-    }
     /* 97 of 100 recent pictures were here by then (tiles vary more in size than H.264);
-       fast: 75 of 100, never more than 20 ms extra */
+       fast: 75 of 100. Never more than a refresh extra (it was 50 ms, 20 fast): what is
+       later than that shows a refresh late instead of holding every picture back. Smooth
+       waits out the WiFi's pauses on purpose (up to 150 ms). */
     const int pct = g_smoothPic ? 99 : g_fastPic ? 75 : 97;
-    const s32 cap = g_smoothPic ? 150 : g_fastPic ? 20 : 50;
-    s32 lo = tmp[0], hi = tmp[(n * pct) / 100 < n ? (n * pct) / 100 : n - 1];
-    if (hi - lo > cap) hi = lo + cap;
-    /* the wait itself only moves slowly: else its own wobble makes the pictures uneven */
+    const s32 cap = g_smoothPic ? 150 : 17;
     static s32 cur;
-    static int fall = 0;
-    if (n == 1) cur = hi;
-    else if (g_smoothPic)
+    if (!odd || n == 0)
     {
-        /* smooth: up at once (the pause that just came is waited out from now on), down
-           slowly (1 ms every 4 pictures) */
-        if (hi > cur) cur = hi;
-        else if (hi < cur && ++fall >= 4) { cur -= 1; fall = 0; }
+        win[pos] = rel;
+        pos = (pos + 1) % 64;
+        if (n < 64) n++;
+        for (int i = 0; i < n; i++)   /* insertion sort, 64 values */
+        {
+            s32 v = win[i];
+            int j = i;
+            while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j--; }
+            tmp[j] = v;
+        }
+        s32 lo = tmp[0], hi = tmp[(n * pct) / 100 < n ? (n * pct) / 100 : n - 1];
+        if (hi - lo > cap) hi = lo + cap;
+        /* the wait itself only moves slowly: else its own wobble makes the pictures uneven */
+        static int fall = 0;
+        if (n == 1) cur = hi;
+        else if (g_smoothPic)
+        {
+            /* smooth: up at once (the pause that just came is waited out from now on), down
+               slowly (1 ms every 4 pictures) */
+            if (hi > cur) cur = hi;
+            else if (hi < cur && ++fall >= 4) { cur -= 1; fall = 0; }
+        }
+        else if (hi > cur) cur += hi - cur > 2 ? 2 : hi - cur;
+        else if (hi < cur) cur -= 1;
     }
-    else if (hi > cur) cur += hi - cur > 2 ? 2 : hi - cur;
-    else if (hi < cur) cur -= 1;
     /* A picture far "earlier" than all before it: the emulator's time jumped ahead of the
        clock (fast forward, catching up after a slowdown) - not the WiFi. Waiting for it held
        pictures back by up to a second, and the wait only shrank 1 ms per picture (the log:
-       "waited 250 ms" at 10 pictures a second). Start the timing over from this one. */
-    if (cur - rel > cap + 10)
+       "waited 250 ms" at 10 pictures a second). Start the timing over from this one. (By the
+       caps the wait had before: the smaller cap must not start it over more often.) */
+    const s32 jump = g_smoothPic ? 150 : g_fastPic ? 20 : 50;
+    if (cur - rel > jump + 10)
     {
         base = d;
         n = 0;
@@ -3638,7 +3652,8 @@ static bool h264Decode(u32 size)
                         g_topStereo[slot] = stereo;
                         g_rotMade[slot] = now;
                         static u32 lastTs = 0;   /* the same picture again: at once */
-                        g_rotDue[slot] = g_h264Ts && g_h264Ts == lastTs ? now : rotDue(g_h264Ts, now);
+                        g_rotDue[slot] = g_h264Ts && g_h264Ts == lastTs ? now
+                                       : rotDue(g_h264Ts, now, g_h264Key || g_h264FrameRepaired);
                         lastTs = g_h264Ts;
                         g_rotSrc[slot] = g_h264Ts;
                         __sync_synchronize();
@@ -3740,6 +3755,7 @@ static void h264Repair(void)
     if (m <= 0 || k <= 0 || k > H264_MAX_PARTS) return;
     int rebuilt[RS_MAX_ROWS];
     int e = rsRebuild(g_h264Buf, LINK_H264_PART, g_h264Have, k, &g_h264Par[0][0], g_h264ParHave, m, rebuilt);
+    if (e > 0) g_h264FrameRepaired = true;
     for (int c = 0; c < e; c++)
     {
         g_h264Got++;
@@ -3788,6 +3804,7 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264Total = -1;
         g_h264Size = 0;
         g_h264SeqKnown = false;
+        g_h264FrameRepaired = false;
         g_h264Key = (fp->flags & LINK_FRAME_KEY) != 0;
         g_h264Layout = fp->flags & (LINK_FRAME_TOP | LINK_FRAME_STEREO | LINK_FRAME_NOBOTTOM);
     }
@@ -3994,8 +4011,7 @@ static u8 g_tpPar[LINK_TILE_MAX_PARITY * LINK_FRAME_MAX_BYTES];
 static bool g_tpParHave[LINK_TILE_MAX_PARITY];
 static u32 g_tpFrame = 0;
 static int g_tpK = -1, g_tpM = 0;
-/* the frame being put together */
-static u32 g_tfCur = 0;
+/* the frame being put together (and g_tfCur, above) */
 static bool g_tfOpen = false, g_tfHaveLast = false;
 static u32 g_tfLastSeq = 0, g_tfBaseSeq = 0;
 static u64 g_tfLastPresent = 0;
@@ -4123,6 +4139,7 @@ static void tileRepair(u32 seqBase)
             fp.seq != seqBase + (u32)rebuilt[c])
             continue;
         g_tileRebuilt++;
+        g_tpRepaired = fp.frameId;   /* its picture is not counted for the wait (rotDue) */
         noteVideoSeq(fp.seq);   /* confirmed as if it had arrived */
         tileDataAny(pk, LINK_FRAME_MAX_BYTES);
     }
