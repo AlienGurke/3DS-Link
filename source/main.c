@@ -2815,6 +2815,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
 static int g_listenFd = -1;
 
 /* sockets (also made anew after the 3DS woke up: sleep can break them) */
+static void playCheckLog(const char* fmt, ...);
+
 static int openListenSocket(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
@@ -2826,8 +2828,14 @@ static int openListenSocket(void)
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(LINK_TCP_PORT);
-    bind(fd, (struct sockaddr*)&addr, sizeof(addr));
-    listen(fd, 1);
+    /* the port may still be held by the app's last run (started again at once, or from the
+       Homebrew Launcher): then it is -1 and the server thread tries again - before, the
+       socket listened on some other port and no emulator ever got through */
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0)
+    {
+        close(fd);
+        return -1;
+    }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     return fd;
 }
@@ -2893,6 +2901,25 @@ static void serverThread(void* arg)
                 if (g_listenFd >= 0) close(g_listenFd);
                 g_listenFd = openListenSocket();
                 LightLock_Unlock(&g_acceptLock);
+            }
+        }
+        if (slot == 0 && g_listenFd < 0)
+        {
+            /* the port was not free: again every half second */
+            static u64 lastTry = 0, firstFail = 0;
+            u64 now = osGetTime();
+            if (!firstFail) firstFail = now;
+            if (now - lastTry >= 500)
+            {
+                lastTry = now;
+                LightLock_Lock(&g_acceptLock);
+                if (g_listenFd < 0) g_listenFd = openListenSocket();
+                LightLock_Unlock(&g_acceptLock);
+                if (g_listenFd >= 0)
+                {
+                    playCheckLog("listen: the port was taken, free after %lu ms\n", (unsigned long)(now - firstFail));
+                    firstFail = 0;
+                }
             }
         }
         struct sockaddr_in peer;
@@ -7131,6 +7158,7 @@ int main(int argc, char** argv)
     exitStep("quit: main loop left");
     checkLogFlush();
     aptSetHomeAllowed(true);   /* the system as usual again */
+    exitStep(g_cfgDirty ? "settings still to write" : "settings written");
     playLogStopThread();
     exitStep("play log thread ended");
     if (g_playLogOpen) playLogTick(false, 0);   /* the game counts as ended with the app */
@@ -7177,6 +7205,15 @@ int main(int argc, char** argv)
     setBottomBacklight(true);
     aptUnhook(&hookCookie);
     gfxExit();
+    if (!aptShouldClose())
+    {
+        /* "Quit the app": ends the whole title, as HOME > Close does, and the 3DS goes back
+           to the HOME Menu. Going back to the Homebrew Launcher crashed the 3DS (its kernel)
+           every time, HOME > Close never */
+        exitStep("done - closing like HOME > Close");
+        APT_PrepareToCloseApplication(true);
+        APT_CloseApplication(NULL, 0, 0);
+    }
     exitStep("done - back to the system");
     return 0;
 }
