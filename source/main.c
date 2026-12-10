@@ -473,6 +473,7 @@ static volatile u32 g_sendPiece = 0x40000;     /* bytes per send() call */
 static volatile u32 g_sendSleepUs = 500;       /* pause when the send buffer is full */
 static volatile u32 g_sendBuf = 0x40000;       /* SO_SNDBUF of the data connection */
 static volatile bool g_sendBlocking = true;    /* blocking sends during big transfers (best on average) */
+static volatile bool g_quitting = false;       /* the app ends: no more blocking sends */
 
 /* During a big transfer nobody else uses the socket service (g_bulkActive),
    so the sender may wait inside it like ftpd does: the system wakes it as soon
@@ -483,11 +484,15 @@ static void setBlocking(int fd, bool on)
     fcntl(fd, F_SETFL, on ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK));
 }
 
+static volatile bool g_netPause;   /* (defined below) */
+static volatile u32 g_sockGen;
+
 static bool sendAll(int fd, const void* buf, size_t len)
 {
     const uint8_t* p = (const uint8_t*)buf;
     while (len > 0)
     {
+        if (g_netPause) return false;   /* the socket service is being restarted: hands off */
         size_t piece = len > g_sendPiece ? g_sendPiece : len;
         ssize_t n = send(fd, p, piece, 0);
         if (n < 0)
@@ -508,21 +513,43 @@ static bool sendAll(int fd, const void* buf, size_t len)
     return true;
 }
 
-static bool recvAll(int fd, void* buf, size_t len)
+/* Reads exactly len bytes. Stops (false) when the app ends or the socket service is being
+   restarted (g_netPause, or g_sockGen moved on from `gen`): the socket is not ours to use then.
+   idleMs != 0: waiting for a new command. Each question to the socket service costs all the
+   other threads time (one shared session), so while nothing comes the pause grows 1, 2, 5,
+   10 ms (back to 1 ms as soon as data comes); and after idleMs without a byte the PC counts
+   as gone (*idle = true) - the emulators ask for events 4 times a second. In the middle of a
+   payload it stays 1 ms (uploads of saves). */
+static bool recvAll(int fd, void* buf, size_t len, u32 gen, u32 idleMs, bool* idle)
 {
+    static const u32 pauseUs[4] = { 1000, 2000, 5000, 10000 };
     uint8_t* p = (uint8_t*)buf;
+    int step = 0;
+    u64 since = idleMs ? osGetTime() : 0;
     while (len > 0)
     {
-        if (!g_running) return false;
+        if (!g_running || g_netPause || gen != g_sockGen) return false;
         ssize_t n = recv(fd, p, len, 0);
         if (n < 0)
         {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) { svcSleepThread(1000000); continue; }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                if (!idleMs || p != (uint8_t*)buf) { svcSleepThread(1000000); continue; }
+                if (osGetTime() - since >= idleMs)
+                {
+                    if (idle) *idle = true;
+                    return false;
+                }
+                svcSleepThread((s64)pauseUs[step] * 1000);
+                if (step < 3) step++;
+                continue;
+            }
             return false;
         }
         if (n == 0) return false;
         p += n;
         len -= (size_t)n;
+        step = 0;
     }
     return true;
 }
@@ -761,7 +788,8 @@ static void removeParts(const char* path, int depth)
 }
 static u64 g_playLogOpen = 0;             /* the game noted as started, not yet as ended */   /* the clock screen (link menu > Clock) */
 static volatile u32 g_sockGen = 0;               /* bumped after waking up: sockets are made anew */
-static volatile bool g_netPause = false;         /* the socket service is being restarted: hands off */
+static volatile bool g_netPause = false;
+static bool g_socUp = false;   /* the socket service is started (main thread only) */         /* the socket service is being restarted: hands off */
 static volatile bool g_wokeUp = false;           /* woke up, not yet connected to melonDS again */
 static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
 static volatile u32 g_wakeConnectGen = 0;        /* ... at the last wake up */
@@ -1451,6 +1479,7 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
     u64 blocks = 0, waitTotal = 0, tick0 = svcGetSystemTick();
     while (sent < length && ok && g_running)
     {
+        if (blocking && g_quitting) { setBlocking(fd, false); blocking = false; }
         if (g_streamState[i] == 0)
         {
             u64 w0 = svcGetSystemTick();
@@ -2083,8 +2112,11 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         g_bulkActive = true;
         if (blocking) setBlocking(fd, true);
         u64 t0 = osGetTime();
-        for (u64 sent = 0; sent < total && okSend; sent += 0x40000)
+        for (u64 sent = 0; sent < total && okSend && g_running; sent += 0x40000)
+        {
+            if (blocking && g_quitting) { setBlocking(fd, false); blocking = false; }
             okSend = sendAll(fd, junk, 0x40000);
+        }
         u64 ms = osGetTime() - t0;
         if (blocking) setBlocking(fd, false);
         g_bulkActive = false;
@@ -2926,6 +2958,25 @@ static LightLock g_cmdLock;
 static LightLock g_acceptLock;
 static volatile int g_slotFd[SERVER_SLOTS] = { -1, -1, -1 };
 static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1 };
+/* who closes a connection: g_slotLock guards g_slotFd. Whoever takes the fd out (sets -1)
+   closes it - the server thread when the connection ends, or the main thread before the socket
+   service restarts (a socket closed after the restart could hit a new socket with the same
+   number). Nothing else is done under this lock. */
+static LightLock g_slotLock;
+static volatile bool g_slotBusy[SERVER_SLOTS];   /* a command is being answered */
+
+/* takes the connection of `slot` out and closes it (if it is still `fd`; -1: whatever is there) */
+static void slotClose(int slot, int fd)
+{
+    LightLock_Lock(&g_slotLock);
+    int cur = g_slotFd[slot];
+    if (cur >= 0 && (fd < 0 || cur == fd))
+    {
+        g_slotFd[slot] = -1;
+        close(cur);
+    }
+    LightLock_Unlock(&g_slotLock);
+}
 
 static bool quickCommand(u16 cmd)
 {
@@ -2954,9 +3005,9 @@ static void serverThread(void* arg)
                 LightLock_Unlock(&g_acceptLock);
             }
         }
-        if (slot == 0 && g_listenFd < 0)
+        if (slot == 0 && g_listenFd < 0 && g_running)
         {
-            /* the port was not free: again every half second */
+            /* the port was not free: again every half second (not while the app ends) */
             static u64 lastTry = 0, firstFail = 0;
             u64 now = osGetTime();
             if (!firstFail) firstFail = now;
@@ -2964,7 +3015,7 @@ static void serverThread(void* arg)
             {
                 lastTry = now;
                 LightLock_Lock(&g_acceptLock);
-                if (g_listenFd < 0) g_listenFd = openListenSocket();
+                if (g_listenFd < 0 && g_running && !g_netPause) g_listenFd = openListenSocket();
                 LightLock_Unlock(&g_acceptLock);
                 if (g_listenFd >= 0)
                 {
@@ -2976,7 +3027,8 @@ static void serverThread(void* arg)
         struct sockaddr_in peer;
         socklen_t plen = sizeof(peer);
         LightLock_Lock(&g_acceptLock);
-        int fd = g_listenFd >= 0 ? accept(g_listenFd, (struct sockaddr*)&peer, &plen) : -1;
+        int fd = g_listenFd >= 0 && g_running && !g_netPause && gen == g_sockGen
+                 ? accept(g_listenFd, (struct sockaddr*)&peer, &plen) : -1;
         LightLock_Unlock(&g_acceptLock);
         if (fd < 0)
         {
@@ -2992,12 +3044,25 @@ static void serverThread(void* arg)
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
             int rbuf = 128 * 1024;   /* saves arrive in 256 KB pieces */
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
+            /* closing ends the connection with a reset at once: the usual goodbye kept the port
+               taken for about a minute after the app ended (an app started again could not be
+               reached). Set here, so it holds however the connection ends. */
+            struct linger lg = { 1, 0 };
+            int lr = setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+            static bool lingerLogged = false;
+            if (!lingerLogged)
+            {
+                lingerLogged = true;
+                playCheckLog("connection: reset on close %s (%d)\n", lr == 0 ? "ok" : "failed", lr == 0 ? 0 : errno);
+            }
         }
 
         GLOCK();
         snprintf(g_peerName, sizeof(g_peerName), "%s", inet_ntoa(peer.sin_addr));
         GUNLOCK();
+        LightLock_Lock(&g_slotLock);
         g_slotFd[slot] = fd;
+        LightLock_Unlock(&g_slotLock);
         int ci = -1;
         u64 connStart = osGetTime();
         playCheckLog("connection: slot %d accepted %s (%lu ms after the start)\n", slot, inet_ntoa(peer.sin_addr),
@@ -3006,16 +3071,24 @@ static void serverThread(void* arg)
         while (g_running && gen == g_sockGen && !g_netPause)
         {
             LinkHeader h;
-            if (!recvAll(fd, &h, sizeof(h))) break;
+            bool idle = false;
+            if (!recvAll(fd, &h, sizeof(h), gen, 20000, &idle))
+            {
+                /* 20 s without a word (the emulators ask 4 times a second): the PC is gone
+                   (WiFi lost, PC asleep) - the slot is free again for its next connection */
+                if (idle) playCheckLog("connection: slot %d silent for 20 s - closed\n", slot);
+                break;
+            }
             if (h.magic != LINK_MAGIC || h.len > LINK_MAX_PAYLOAD + LINK_MAX_PATH + 64) break;
             u64 r0 = svcGetSystemTick();
-            if (h.len && !recvAll(fd, payload, h.len)) break;
+            if (h.len && !recvAll(fd, payload, h.len, gen, 0, NULL)) break;
             if (h.cmd == LINK_CMD_WRITE)
             {
                 g_upBytes += h.len;
                 g_upRecvTicks += svcGetSystemTick() - r0;
             }
             bool ok;
+            g_slotBusy[slot] = true;
             if (quickCommand(h.cmd)) ok = handleCommand(fd, &h, payload, &ci);
             else
             {
@@ -3024,13 +3097,16 @@ static void serverThread(void* arg)
                 ok = handleCommand(fd, &h, payload, &ci);
                 LightLock_Unlock(&g_cmdLock);
             }
+            g_slotBusy[slot] = false;
             if (!ok) break;
             if (h.cmd == LINK_CMD_HELLO && ci >= 0 && g_slotCi[slot] != ci)
             {
                 g_slotCi[slot] = ci;
                 /* the same emulator on another connection: that one is dead (it reconnected) */
+                LightLock_Lock(&g_slotLock);
                 for (int o = 0; o < SERVER_SLOTS; o++)
                     if (o != slot && g_slotCi[o] == ci && g_slotFd[o] >= 0) shutdown(g_slotFd[o], SHUT_RDWR);
+                LightLock_Unlock(&g_slotLock);
             }
         }
 
@@ -3039,8 +3115,7 @@ static void serverThread(void* arg)
         LightLock_Lock(&g_cmdLock);
         if (g_arcUser == slot) closeLinkArchive();   /* the emulator is gone: let go of the save */
         LightLock_Unlock(&g_cmdLock);
-        close(fd);
-        g_slotFd[slot] = -1;
+        slotClose(slot, fd);   /* (unless the main thread took it already, see g_slotLock) */
         g_slotCi[slot] = -1;
         if (ci >= 0)
         {
@@ -4533,14 +4608,14 @@ static void aptHookFunc(APT_HookType hook, void* param)
     }
     else if (hook == APTHOOK_ONWAKEUP)
     {
-        /* the WiFi needs a few seconds to come back; the main loop then makes
-           the sockets anew (and restarts the socket service if needed) */
+        /* the WiFi needs a few seconds to come back; the main loop then restarts the socket
+           service and makes the sockets anew - only there (sockets made here, before the WiFi
+           is back, went with that restart a moment later anyway) */
         g_lidClosed = false;
         svcOpenAll();
         g_suspended = false;
         g_wakeConnectGen = g_connectGen;
         g_wokeUp = true;
-        g_sockGen++;
     }
 }
 
@@ -5850,6 +5925,7 @@ int main(int argc, char** argv)
     LightLock_Init(&g_ackLock);
     LightLock_Init(&g_cmdLock);
     LightLock_Init(&g_acceptLock);
+    LightLock_Init(&g_slotLock);
     static aptHookCookie hookCookie;
     aptHook(&hookCookie, aptHookFunc, NULL);
     /* HOME opens the 3DS Link menu (games never see it); HOME in the menu: the HOME Menu */
@@ -5871,7 +5947,8 @@ int main(int argc, char** argv)
     u32* socBuf = (u32*)memalign(SOC_ALIGN, SOC_BUFFERSIZE);
     g_payload = (uint8_t*)malloc(LINK_MAX_PAYLOAD + LINK_MAX_PATH + 64);
     g_outbuf = (uint8_t*)malloc(LINK_MAX_PAYLOAD);
-    if (!socBuf || !g_payload || !g_outbuf || R_FAILED(socInit(socBuf, SOC_BUFFERSIZE)))
+    if (socBuf && g_payload && g_outbuf) g_socUp = R_SUCCEEDED(socInit(socBuf, SOC_BUFFERSIZE));
+    if (!g_socUp)
     {
         printf("\x1b[1;1H\x1b[36m%s\x1b[0m\n\n", T(S_TITLE));
         printf("\x1b[31m%s\x1b[0m\n", T(S_WIFI_FAIL));
@@ -6342,19 +6419,44 @@ int main(int argc, char** argv)
                     {
                         lastWakeTry = now;
                         wakeTries++;
+                        STAGE("socket service restart");
                         g_netPause = true;
-                        svcSleepThread(60000000LL);   /* the threads step back */
-                        /* close the old sockets here (not in the threads): after the
+                        /* the threads step back: none inside a command any more (at most 2 s),
+                           and the others see the pause (they look every 10-20 ms) */
+                        for (int t = 0; t < 100; t++)
+                        {
+                            bool busy = false;
+                            for (int i = 0; i < SERVER_SLOTS; i++) busy |= g_slotBusy[i];
+                            if (!busy) break;
+                            svcSleepThread(20000000LL);
+                        }
+                        svcSleepThread(60000000LL);
+                        /* close ALL the old sockets here (not in the threads): after the
                            restart a new socket may get the same number again */
-                        close(g_listenFd); g_listenFd = -1;
-                        close(g_udpFd); g_udpFd = -1;
-                        close(g_videoFd); g_videoFd = -1;
-                        socExit();
-                        socInit(socBuf, SOC_BUFFERSIZE);
+                        for (int i = 0; i < SERVER_SLOTS; i++) slotClose(i, -1);
+                        LightLock_Lock(&g_acceptLock);
+                        if (g_listenFd >= 0) close(g_listenFd);
+                        g_listenFd = -1;
+                        LightLock_Unlock(&g_acceptLock);
+                        if (g_udpFd >= 0) close(g_udpFd);
+                        g_udpFd = -1;
+                        if (g_videoFd >= 0) close(g_videoFd);
+                        g_videoFd = -1;
+                        if (g_socUp) socExit();
+                        g_socUp = false;
+                        for (int t = 0; t < 5 && !g_socUp; t++)
+                        {
+                            if (t) svcSleepThread(100000000LL);
+                            g_socUp = R_SUCCEEDED(socInit(socBuf, SOC_BUFFERSIZE));
+                        }
+                        playCheckLog("wake: socket service restarted%s (try %d)\n", g_socUp ? "" : " - FAILED", wakeTries);
                         g_netPause = false;
-                        g_sockGen++;
-                        u32 newIp = (u32)gethostid();
-                        if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
+                        if (g_socUp)
+                        {
+                            g_sockGen++;   /* the threads make their sockets anew */
+                            u32 newIp = (u32)gethostid();
+                            if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
+                        }
                     }
                 }
             }
@@ -7226,9 +7328,17 @@ int main(int argc, char** argv)
     exitStep("activity log noted");
     archiveWait();   /* the archive is never left half-written */
     exitStep("archive done");
+    /* a big transfer still running (ROM stream, speed test) stops first, and no longer waits
+       inside the socket service for room (with the PC gone that could last for ever and
+       every other socket call - closing included - would wait behind it): at most 1 s */
+    g_quitting = true;
+    g_sendBlocking = false;
     g_running = false;
+    for (int t = 0; t < 50 && g_bulkActive; t++) svcSleepThread(20000000LL);
+    const bool bulkStuck = g_bulkActive;
+    if (bulkStuck) playCheckLog("quit: a transfer still hangs in the socket service\n");
     LightLock_Lock(&g_acceptLock);   /* (not while a server thread is in accept) */
-    close(g_listenFd);
+    if (g_listenFd >= 0) close(g_listenFd);
     g_listenFd = -1;
     LightLock_Unlock(&g_acceptLock);
     threadJoin(inp, U64_MAX);
@@ -7236,26 +7346,32 @@ int main(int argc, char** argv)
     threadJoin(vrx, U64_MAX);
     if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
     exitStep("input and video threads ended");
-    /* the server threads end (they see g_running) before the socket service goes; their
-       connections ended at once (a reset), not the usual goodbye: that kept the port taken for about a
-       minute, and the app started again could not be reached (the threads see g_running) */
-    for (int i = 0; i < SERVER_SLOTS; i++)
-        if (g_slotFd[i] >= 0)
-        {
-            struct linger lg = { 1, 0 };
-            setsockopt(g_slotFd[i], SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-        }
+    /* the server threads end (they see g_running) before the socket service goes. Their
+       connections end with a reset (SO_LINGER set when they were accepted); once more here for
+       one still open, in case (not if a transfer hangs in the socket service: it would wait) */
+    if (!bulkStuck)
+    {
+        LightLock_Lock(&g_slotLock);
+        for (int i = 0; i < SERVER_SLOTS; i++)
+            if (g_slotFd[i] >= 0)
+            {
+                struct linger lg = { 1, 0 };
+                setsockopt(g_slotFd[i], SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+            }
+        LightLock_Unlock(&g_slotLock);
+    }
     bool srvEnded = true;
     for (int i = 0; i < SERVER_SLOTS; i++)
-        if (R_FAILED(threadJoin(srvs[i], 10000000000LL))) srvEnded = false;
-    exitStep(srvEnded ? "server threads ended" : "server threads: one still running after 2 s");
+        if (R_FAILED(threadJoin(srvs[i], bulkStuck ? 2000000000LL : 10000000000LL))) srvEnded = false;
+    exitStep(srvEnded ? "server threads ended" : "server threads: one still running after 10 s");
     threadFree(inp);
     threadFree(vid);
     threadFree(vrx);
-    for (int i = 0; i < SERVER_SLOTS; i++) threadFree(srvs[i]);
-    close(g_udpFd);
-    close(g_videoFd);
-    socExit();
+    for (int i = 0; i < SERVER_SLOTS; i++) threadFree(srvs[i]);   /* (not one still running) */
+    if (g_udpFd >= 0) close(g_udpFd);
+    if (g_videoFd >= 0) close(g_videoFd);
+    if (g_socUp) socExit();
+    g_socUp = false;
     exitStep("sockets closed");
     if (g_mvdReady) mvdstdExit();
     irrstExit();
