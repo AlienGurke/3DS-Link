@@ -42,12 +42,20 @@ static LightLock g_lock;
    different service - and while ptm was busy writing its log, the closed sessions piled up
    in the service manager. The 3DS crashed after the app ended (in sm, or the HOME Menu). */
 static bool g_svcAm = false, g_svcCfg = false, g_svcPtmSysm = false, g_svcMcu = false, g_svcPtmu = false, g_svcAc = false;
+/* gsp::Lcd (screen lights): opened and closed with the others, but used only by the main
+   thread (the APT hook runs there too) - so used without g_svcLock, which a background
+   question can hold for seconds */
+static volatile bool g_svcLcd = false;
 /* While the HOME Menu is in front (or the 3DS sleeps) the app holds none of these sessions:
    the HOME Menu needs the same services, and their number of sessions is small. g_svcLock
    (recursive) around every use; suspending waits until a question in progress is answered. */
 static RecursiveLock g_svcLock;
 #define SVC_BEGIN() RecursiveLock_Lock(&g_svcLock)
 #define SVC_END() RecursiveLock_Unlock(&g_svcLock)
+/* set (by the APT hook) before it waits for the lock to let the services go: work that asks
+   many questions in a row (steps, Activity Log pieces) stops asking, so the HOME Menu or the
+   sleep waits for one question at most */
+static volatile bool g_svcClosing = false;
 
 static void svcOpenAll(void)
 {
@@ -58,12 +66,17 @@ static void svcOpenAll(void)
     if (!g_svcMcu) g_svcMcu = R_SUCCEEDED(mcuHwcInit());
     if (!g_svcPtmu) g_svcPtmu = R_SUCCEEDED(ptmuInit());
     if (!g_svcAc) g_svcAc = R_SUCCEEDED(acInit());
+    if (!g_svcLcd) g_svcLcd = R_SUCCEEDED(gspLcdInit());
+    g_svcClosing = false;
     SVC_END();
 }
 
 static void svcCloseAll(void)
 {
+    g_svcClosing = true;
     SVC_BEGIN();
+    if (g_svcLcd) gspLcdExit();
+    g_svcLcd = false;
     if (g_svcAc) acExit();
     if (g_svcPtmu) ptmuExit();
     if (g_svcMcu) mcuHwcExit();
@@ -3865,8 +3878,14 @@ static void videoRecvThread(void* arg)
             __atomic_store_n(&g_vringHead, next, __ATOMIC_RELEASE);
         }
         /* nothing (more) there: sleep in our own thread (never block inside the
-           shared socket service, see sendAll) */
-        if (got == 0) svcSleepThread(500000);   /* 0.5 ms */
+           shared socket service, see sendAll). 0.5 ms while pictures come (within the last
+           second), else 5 ms: each look is a question to the socket service, which all the
+           threads share - 2000 a second for nothing slowed the others (input, commands) */
+        if (got == 0)
+        {
+            u64 lv = g_lastVideoTime;
+            svcSleepThread(lv && osGetTime() - lv < 1000 ? 500000 : 5000000);
+        }
     }
 }
 
@@ -4560,10 +4579,13 @@ static void moveOldFiles(void)
    one - the 3DS froze when HOME was pressed. */
 static void lcdBacklight(u32 screen, bool on)
 {
-    if (R_FAILED(gspLcdInit())) return;
+    /* the session opened once (svcOpenAll); only if it is not open (it should be whenever the
+       main thread runs) one just for this */
+    const bool own = !g_svcLcd;
+    if (own && R_FAILED(gspLcdInit())) return;
     if (on) GSPLCD_PowerOnBacklight(screen);
     else GSPLCD_PowerOffBacklight(screen);
-    gspLcdExit();
+    if (own) gspLcdExit();
 }
 
 static bool g_bottomDark = false;
@@ -4914,6 +4936,7 @@ static Result playService(Handle* h)
 static Result playHistoryRead(s32 start, s32 count, PlayEntry* out)
 {
     Handle h;
+    if (g_svcClosing) return -1;   /* the services are being let go: the next piece not asked */
     SVC_BEGIN();
     Result r = playService(&h);
     if (R_FAILED(r)) { SVC_END(); return r; }
@@ -5593,18 +5616,27 @@ static int archiveSteps(void)
         return 0;
     }
     u32 from = have > 3 ? have - 3 : 0;
-    SVC_BEGIN();
-    if (!g_svcPtmu) { SVC_END(); free(out); playCheckLog("steps: no ptm:u\n"); return -1; }
-    Handle h = *ptmuGetSessionHandle();
     static u16 v[24 * 30];
     u32 chunk = 30, asked = 0;
     Result r = 0;
     u32 d = from;
     while (d < days)
     {
+        /* the services only for one question at a time (going to the HOME Menu or to sleep
+           waits for the question in progress - not for all of them); stopped when the HOME
+           Menu comes, the 3DS sleeps or the app ends: nothing written, next time again */
+        if (g_suspended || g_arcHurry || !g_running || g_svcClosing)
+        {
+            free(out);
+            playCheckLog("steps: stopped (HOME Menu, sleep or quitting)\n");
+            return -1;
+        }
         u32 n = days - d < chunk ? days - d : chunk;
         memset(v, 0, sizeof(v));
-        r = stepsAsk(h, first + (u64)d * day, n * 24, v);
+        SVC_BEGIN();
+        if (!g_svcPtmu) { SVC_END(); free(out); playCheckLog("steps: no ptm:u\n"); return -1; }
+        r = stepsAsk(*ptmuGetSessionHandle(), first + (u64)d * day, n * 24, v);
+        SVC_END();
         asked++;
         if (R_FAILED(r) && chunk > 1) { chunk = 1; continue; }   /* if PTM wants smaller requests */
         if (R_FAILED(r)) break;
@@ -5619,7 +5651,6 @@ static int archiveSteps(void)
         }
         d += n;
     }
-    SVC_END();
     if (R_FAILED(r)) playCheckLog("steps: PTM said %08lX\n", (unsigned long)r);
     u32 total = d;   /* days now known */
     int ret = -1;
@@ -7375,11 +7406,11 @@ int main(int argc, char** argv)
     exitStep("sockets closed");
     if (g_mvdReady) mvdstdExit();
     irrstExit();
+    setTopBacklight(true);   /* (before the screen light service goes with the others) */
+    setBottomBacklight(true);
     /* the system services last, after every thread has ended */
     svcCloseAll();
     exitStep("services closed");
-    setTopBacklight(true);
-    setBottomBacklight(true);
     aptUnhook(&hookCookie);
     gfxExit();
     exitStep("done - back to the system");
