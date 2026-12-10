@@ -44,6 +44,7 @@ static LightLock g_lock;
 static bool g_svcAm = false, g_svcCfg = false, g_svcPtmSysm = false, g_svcMcu = false, g_svcPtmu = false, g_svcAc = false;
 static Handle g_ptmPlayH = 0, g_ptmSysmH = 0, g_ptmUH = 0;   /* own sessions for the raw commands */
 static volatile bool g_suspended = false;   /* in the HOME Menu or asleep: background work waits */
+static u64 g_appStart = 0;   /* when the app started (osGetTime) */
 static volatile bool g_arcHurry = false;    /* the app ends: no waiting, no system data */
 static volatile int g_lockWaitLine = 0, g_lockWaitHeldAt = 0;
 static volatile u64 g_lockWaitMs = 0;
@@ -4007,7 +4008,6 @@ static const char* volatile g_inputStage = "start";
 static const char* volatile g_inStallStage = NULL;
 static volatile u64 g_inStallFrom = 0;
 static volatile bool g_arcHistBusy = false;    /* the Activity Log entries are being read */
-static u64 g_appStart = 0;
 static const char* volatile g_mainStage = "start";
 static const char* volatile g_stallStage = NULL;
 static volatile u64 g_stallFrom = 0;
