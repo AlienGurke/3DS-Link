@@ -6293,10 +6293,9 @@ int main(int argc, char** argv)
         {
             static u32 shownNo = 0, prevSrc = 0;
             static u64 prevShown = 0;
-            /* if every picture lately waited more than a refresh beyond its due time, the
-               lock to the refreshes sits a refresh too late: move it one earlier (less delay) */
-            static s32 heldMin = 0x7FFFFFFF;
-            static int heldN = 0;
+            /* if the last pictures each waited clearly beyond their due time, the lock to the
+               refreshes sits a refresh too late: move it one earlier (less delay) */
+            static int heldRun = 0;
             static bool advance = false;
             u32 w = g_rotWritten;
             __sync_synchronize();
@@ -6361,17 +6360,15 @@ int main(int argc, char** argv)
                 {
                     if (src && prevSrc)
                     {
+                        /* Three pictures in a row shown more than 14 ms after they were due:
+                           the next one a refresh earlier (one shorter gap, a tiny hitch). It
+                           took all of 120 pictures (4 s) before - one late picture (a key
+                           frame) put every later one a refresh behind, and with the WiFi's
+                           ups and downs it hardly ever came back. */
                         s32 held = (s32)(now - g_rotDue[pick]);
-                        if (held < heldMin) heldMin = held;
-                        /* (over 4 s, not 1: each move shows one picture a refresh early - a
-                           tiny hitch of its own, so only when the wait clearly persists) */
-                        if (++heldN >= 120)
-                        {
-                            advance = heldMin > 14;
-                            heldMin = 0x7FFFFFFF;
-                            heldN = 0;
-                        }
-                        else advance = false;
+                        heldRun = held > 14 ? heldRun + 1 : 0;
+                        advance = heldRun >= 3;
+                        if (advance) heldRun = 0;
                     }
                     prevSrc = src;
                     prevShown = now;
