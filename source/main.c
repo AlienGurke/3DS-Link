@@ -2860,6 +2860,7 @@ static int g_listenFd = -1;
 
 /* sockets (also made anew after the 3DS woke up: sleep can break them) */
 static void playCheckLog(const char* fmt, ...);
+static int g_listenPort = 0;   /* which of the LINK_TCP_PORTS it got */
 
 static int openListenSocket(void)
 {
@@ -2871,15 +2872,21 @@ static int openListenSocket(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(LINK_TCP_PORT);
-    /* the port may still be held by the app's last run (started again at once, or from the
-       Homebrew Launcher): then it is -1 and the server thread tries again - before, the
-       socket listened on some other port and no emulator ever got through */
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0)
+    /* the port may still be held by the app's last run for about a minute (its connections
+       wait out their end there, whatever SO_REUSEADDR says): then the next of
+       LINK_TCP_PORTS, which the PC tries in turn; none free: -1, the server thread tries again */
+    int i;
+    for (i = 0; i < LINK_TCP_PORTS; i++)
+    {
+        addr.sin_port = htons(LINK_TCP_PORT + i);
+        if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) break;
+    }
+    if (i == LINK_TCP_PORTS || listen(fd, 1) != 0)
     {
         close(fd);
         return -1;
     }
+    g_listenPort = LINK_TCP_PORT + i;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     return fd;
 }
@@ -2961,7 +2968,7 @@ static void serverThread(void* arg)
                 LightLock_Unlock(&g_acceptLock);
                 if (g_listenFd >= 0)
                 {
-                    playCheckLog("listen: the port was taken, free after %lu ms\n", (unsigned long)(now - firstFail));
+                    playCheckLog("listen: port %d free after %lu ms\n", g_listenPort, (unsigned long)(now - firstFail));
                     firstFail = 0;
                 }
             }
@@ -5889,7 +5896,8 @@ int main(int argc, char** argv)
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
     g_listenFd = openListenSocket();
-    playCheckLog(g_listenFd >= 0 ? "listen: ready\n" : "listen: the port is still taken - trying again\n");
+    if (g_listenFd >= 0) playCheckLog("listen: ready on port %d\n", g_listenPort);
+    else playCheckLog("listen: all ports still taken - trying again\n");
     g_udpFd = openUdpSocket(LINK_UDP_PORT, 0);
     markInputPriority(g_udpFd);
     g_videoFd = openUdpSocket(LINK_VIDEO_PORT, 128 * 1024);   /* room for bursts of tile packets */
@@ -7228,10 +7236,15 @@ int main(int argc, char** argv)
     threadJoin(vrx, U64_MAX);
     if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
     exitStep("input and video threads ended");
-    /* the connections shut, so no server thread waits in a socket call; then all of them
-       ended before the socket service goes (killed in the middle of a call before) */
+    /* the server threads end (they see g_running) before the socket service goes; their
+       connections ended at once (a reset), not the usual goodbye: that kept the port taken for about a
+       minute, and the app started again could not be reached (the threads see g_running) */
     for (int i = 0; i < SERVER_SLOTS; i++)
-        if (g_slotFd[i] >= 0) shutdown(g_slotFd[i], SHUT_RDWR);
+        if (g_slotFd[i] >= 0)
+        {
+            struct linger lg = { 1, 0 };
+            setsockopt(g_slotFd[i], SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        }
     bool srvEnded = true;
     for (int i = 0; i < SERVER_SLOTS; i++)
         if (R_FAILED(threadJoin(srvs[i], 10000000000LL))) srvEnded = false;
