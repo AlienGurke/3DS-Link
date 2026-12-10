@@ -871,6 +871,10 @@ static inline u32 tickMs(void) { return (u32)(svcGetSystemTick() / (SYSCLOCK_ARM
 static volatile u32 g_tileShown = 0, g_tileForced = 0;   /* tiles: pictures shown, by the 250 ms safety net */
 static u64 g_vblankTime = 0;   /* when the last screen refresh began (main loop) */
 static u32 g_vblankTickMs = 0; /* the same, in tickMs() */
+static u64 g_vblankTick = 0;   /* the same, in svcGetSystemTick() */
+/* decoder -> main loop: a picture was put into the ring (the main loop waits for it late in
+   the refresh, see there) */
+static LightEvent g_picEvent;
 /* while it moves: how many screen refreshes each picture stood (1, 2, 3, 4+) */
 static volatile u32 g_dispGaps[4];
 static volatile u32 g_rotLate = 0, g_rotStutter = 0, g_rotWaitSum = 0, g_rotWaitN = 0;
@@ -3457,6 +3461,7 @@ static void presentFrame(void)
     g_rotSrc[slot] = g_tileTs;
     __sync_synchronize();
     g_rotWritten = no;
+    LightEvent_Signal(&g_picEvent);
     g_tileShown++;
 #ifdef LINK_HOST_TEST
     link_test_on_present(g_dsBack);
@@ -3658,6 +3663,7 @@ static bool h264Decode(u32 size)
                         g_rotSrc[slot] = g_h264Ts;
                         __sync_synchronize();
                         g_rotWritten = no;
+                        LightEvent_Signal(&g_picEvent);
                         g_rotMode = true;
                         g_h264Shown++;
                     }
@@ -6132,6 +6138,7 @@ int main(int argc, char** argv)
     markInputPriority(g_udpFd);
     g_videoFd = openUdpSocket(LINK_VIDEO_PORT, 128 * 1024);   /* room for bursts of tile packets */
     LightEvent_Init(&g_vringEvent, RESET_ONESHOT);
+    LightEvent_Init(&g_picEvent, RESET_ONESHOT);
 
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -6169,9 +6176,40 @@ int main(int argc, char** argv)
     const int LIST_ROWS = 14;
     int redrawBoth = 2;
 
+    u32 rotLooked = 0;          /* g_rotWritten when the main loop last looked at the ring */
+    u64 bodyTick = 0;           /* when this round's work began (after the wait below) */
+    u32 bodyPeakUs = 0;         /* how long that work took lately (slowly falling peak) */
+    bool lagPending = false;    /* a picture was drawn: its delay is taken at the refresh */
+    u32 lagPcHad = 0;
     while ((STAGE("aptMainLoop (HOME, sleep)"), aptMainLoop()) && g_running)
     {
         g_mainBeat = osGetTime();
+        /* While pictures come: the round's work late in the refresh, not right after it. A
+           picture decoded just after the refresh began waited for the next round and showed
+           a whole refresh later (~17 ms of the ~80 ms delay). Now the loop waits until about
+           11.5 ms into the refresh - or less, by how long its work took lately, so it is
+           always done before the next refresh - or until the decoder puts a new picture into
+           the ring, and draws then: shown at the very next refresh. The input is read after
+           the wait (only fresher), and the screen changes at the same refresh as before, so
+           the menus answer as quickly. Without pictures nothing changes. */
+        {
+            u64 lv = g_lastVideoTime;
+            if (lv && g_gameStarted && g_vblankTick && osGetTime() - lv < 1000)
+            {
+                STAGE("waiting for a picture");
+                s32 budgetUs = 16715 - 2500 - (s32)bodyPeakUs;
+                if (budgetUs > 11500) budgetUs = 11500;
+                const u64 perUs = SYSCLOCK_ARM11 / 1000000;
+                u64 deadline = g_vblankTick + (budgetUs > 0 ? (u64)budgetUs * perUs : 0);
+                while (g_rotWritten == rotLooked)
+                {
+                    u64 t = svcGetSystemTick();
+                    if (t >= deadline) break;
+                    LightEvent_WaitTimeout(&g_picEvent, (s64)((deadline - t) * 1000 / perUs));
+                }
+            }
+        }
+        bodyTick = svcGetSystemTick();
         STAGE("loop");
         if (g_stallStage)
         {
@@ -6251,12 +6289,6 @@ int main(int argc, char** argv)
 
         /* H.264: the newest decoded picture that is due (a backlog is shown at once) */
         bool newPicture = false;
-        {
-            static u64 lastIter = 0;
-            u64 t = osGetTime();
-            if (lastIter && t - lastIter > 25) g_loopSlow++;
-            lastIter = t;
-        }
         /* both H.264 and tiles: decoded pictures wait in the ring until they are due */
         {
             static u32 shownNo = 0, prevSrc = 0;
@@ -6268,9 +6300,11 @@ int main(int argc, char** argv)
             static bool advance = false;
             u32 w = g_rotWritten;
             __sync_synchronize();
-            /* the time of the refresh, not of this line: how long the loop took to get here
-               varies, and would shift pictures near the edge to the next refresh */
-            u64 now = g_vblankTime ? g_vblankTime : osGetTime();
+            rotLooked = w;
+            /* the time of the refresh at which what is drawn now appears (the next one), not
+               of this line: how long the loop took to get here varies, and would shift
+               pictures near the edge to the next refresh */
+            u64 now = g_vblankTime ? g_vblankTime + 17 : osGetTime();
             if (w - shownNo > 1000) shownNo = w - 1;   /* restarted */
             u32 first = shownNo + 1;
             if (w >= ROT_SLOTS - 1 && first < w - (ROT_SLOTS - 2)) first = w - (ROT_SLOTS - 2);
@@ -6342,19 +6376,10 @@ int main(int argc, char** argv)
                     prevSrc = src;
                     prevShown = now;
                     /* how long after the PC had this picture it shows: it is drawn now and
-                       appears with the next refresh (~17 ms) */
-                    if (src && g_clockKnown)
-                    {
-                        u32 pcHad = src + g_emuOff;                       /* PC clock */
-                        u32 shown = g_vblankTickMs + 17 + g_clockOff;     /* PC clock */
-                        s32 lag = (s32)(shown - pcHad);
-                        if (lag > 0 && lag < 2000)
-                        {
-                            g_lagCount++;
-                            g_lagSum += (u32)lag;
-                            if ((u32)lag > g_lagMax) g_lagMax = (u32)lag;
-                        }
-                    }
+                       appears with the refresh after the swap - taken there (if the round
+                       ran past the refresh, it shows one later, and that counts too) */
+                    lagPending = src && g_clockKnown;
+                    lagPcHad = src + g_emuOff;                            /* PC clock */
                 }
                 g_rotIdx = pick;
                 shownNo = pickNo;
@@ -7461,10 +7486,39 @@ int main(int argc, char** argv)
         }
         STAGE("swap, vblank");
         gfxFlushBuffers();
+        {
+            /* how long the round's work took, for the wait at the top (one-off long rounds
+               are capped: they miss a refresh anyway); the peak falls 1.2 ms a second */
+            u32 us = (u32)((svcGetSystemTick() - bodyTick) / (SYSCLOCK_ARM11 / 1000000));
+            if (us > 14000) us = 14000;
+            bodyPeakUs = bodyPeakUs > 20 ? bodyPeakUs - 20 : 0;
+            if (us > bodyPeakUs) bodyPeakUs = us;
+        }
         gfxSwapBuffers();
         gspWaitForVBlank();
         g_vblankTime = osGetTime();
         g_vblankTickMs = tickMs();
+        g_vblankTick = svcGetSystemTick();
+        {
+            /* screen refreshes the main loop missed (from refresh to refresh: the wait at the
+               top makes the rounds themselves uneven) */
+            static u64 lastVblank = 0;
+            if (lastVblank && g_vblankTime - lastVblank > 25) g_loopSlow++;
+            lastVblank = g_vblankTime;
+        }
+        if (lagPending)
+        {
+            /* the picture drawn this round is on the screen from this refresh on */
+            lagPending = false;
+            u32 shown = g_vblankTickMs + g_clockOff;     /* PC clock */
+            s32 lag = (s32)(shown - lagPcHad);
+            if (lag > 0 && lag < 2000)
+            {
+                g_lagCount++;
+                g_lagSum += (u32)lag;
+                if ((u32)lag > g_lagMax) g_lagMax = (u32)lag;
+            }
+        }
     }
 
     exitStep("quit: main loop left");
