@@ -3502,6 +3502,7 @@ static bool g_h264FrameRepaired = false;   /* this frame needed packets rebuilt 
 /* for the check log (every minute): how long the hardware decoder takes per frame, and
    how many frames were given up because the next one's first packet came first */
 static u64 g_mvdTicks = 0;   /* this frame, in the decoder's calls */
+static u64 g_decInRing = 0;  /* when its picture was in the ring (the main loop runs at once after) */
 static u32 g_decN = 0, g_superseded = 0;
 static u64 g_decSum = 0, g_decMax = 0, g_decAllSum = 0, g_decAllMax = 0;
 static volatile bool g_h264Broken = true;   /* waits for a key frame (asked for in the input packets) */
@@ -3550,6 +3551,11 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
     const int pct = g_smoothPic ? 99 : g_fastPic ? 75 : 97;
     const s32 cap = g_smoothPic ? 150 : 17;
     static s32 cur;
+    /* (if nearly every frame is "odd" - lossy WiFi, every frame repaired - they are counted
+       after all: else the wait would stand still at whatever it was) */
+    static int oddRun = 0;
+    if (odd && ++oddRun >= 8) odd = false;
+    if (!odd) oddRun = 0;
     if (!odd || n == 0)
     {
         win[pos] = rel;
@@ -3673,9 +3679,14 @@ static bool h264Decode(u32 size)
                         g_rotSrc[slot] = g_h264Ts;
                         __sync_synchronize();
                         g_rotWritten = no;
-                        LightEvent_Signal(&g_picEvent);
                         g_rotMode = true;
                         g_h264Shown++;
+                        /* last: the main loop is above this thread and runs at once - it
+                           must see g_rotMode already set (else the first H.264 picture after
+                           tiles is drawn as a tile picture) */
+                        __sync_synchronize();
+                        g_decInRing = svcGetSystemTick();
+                        LightEvent_Signal(&g_picEvent);
                     }
                 }
             }
@@ -3872,11 +3883,14 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         if (g_h264Broken && !g_h264Key && !(g_allowGlitch && g_h264Clean)) { g_h264Dropped++; return; }
         if (g_h264Broken && !g_h264Key) g_h264Glitched++;
         g_mvdTicks = 0;
+        g_decInRing = 0;
         u64 t0 = svcGetSystemTick();
         bool ok = h264Decode(g_h264Size);
         if (ok)
         {
-            u64 all = svcGetSystemTick() - t0;   /* with putting it into the ring */
+            /* with putting it into the ring - up to the signal: the main loop, above this
+               thread, draws right after it, and that is not the decoder's time */
+            u64 all = (g_decInRing > t0 ? g_decInRing : svcGetSystemTick()) - t0;
             g_decN++;
             g_decSum += g_mvdTicks;
             g_decAllSum += all;
