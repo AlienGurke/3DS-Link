@@ -3499,6 +3499,11 @@ static u8 g_h264Have[H264_MAX_PARTS];
 static u32 g_h264Frame = 0;
 static bool g_h264Open = false, g_h264Key = false;
 static bool g_h264FrameRepaired = false;   /* this frame needed packets rebuilt from parity */
+/* for the check log (every minute): how long the hardware decoder takes per frame, and
+   how many frames were given up because the next one's first packet came first */
+static u64 g_mvdTicks = 0;   /* this frame, in the decoder's calls */
+static u32 g_decN = 0, g_superseded = 0;
+static u64 g_decSum = 0, g_decMax = 0, g_decAllSum = 0, g_decAllMax = 0;
 static volatile bool g_h264Broken = true;   /* waits for a key frame (asked for in the input packets) */
 static bool g_h264Clean = false;   /* a key frame was decoded since the decoder started */
 /* option: decode on after a lost frame (smoother; where it moved, the picture is slightly
@@ -3624,12 +3629,17 @@ static bool h264Decode(u32 size)
                     memcpy(g_mvdIn, nal, len);
                     GSPGPU_FlushDataCache(g_mvdIn, len);
                     MVDSTD_ProcessNALUnitOut out;
+                    u64 t0 = svcGetSystemTick();
                     Result ret = mvdstdProcessVideoFrame(g_mvdIn, len, 0, &out);
+                    g_mvdTicks += svcGetSystemTick() - t0;
                     if (!MVD_CHECKNALUPROC_SUCCESS(ret)) { g_h264Errors++; return false; }
                     if (ret != MVD_STATUS_PARAMSET && ret != MVD_STATUS_INCOMPLETEPROCESSING)
                     {
                         g_mvdConfig.physaddr_outdata0 = osConvertVirtToPhys(g_mvdOut);
-                        if (mvdstdRenderVideoFrame(&g_mvdConfig, true) != MVD_STATUS_OK) { g_h264Errors++; return false; }
+                        t0 = svcGetSystemTick();
+                        Result rr = mvdstdRenderVideoFrame(&g_mvdConfig, true);
+                        g_mvdTicks += svcGetSystemTick() - t0;
+                        if (rr != MVD_STATUS_OK) { g_h264Errors++; return false; }
                         GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * height * 2);
                         if (g_mvdSkipOut) { g_mvdSkipOut = false; goto nextNal; }
                         u32 no = g_rotWritten + 1;
@@ -3795,6 +3805,7 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
                 if (!g_h264Broken) g_stallSince = osGetTime();
                 g_h264Broken = true;
                 g_h264Dropped++;
+                g_superseded++;
             }
             g_h264Open = false;
         }
@@ -3860,7 +3871,36 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
            (the picture is slightly wrong where it moved until the key frame arrives) */
         if (g_h264Broken && !g_h264Key && !(g_allowGlitch && g_h264Clean)) { g_h264Dropped++; return; }
         if (g_h264Broken && !g_h264Key) g_h264Glitched++;
+        g_mvdTicks = 0;
+        u64 t0 = svcGetSystemTick();
         bool ok = h264Decode(g_h264Size);
+        if (ok)
+        {
+            u64 all = svcGetSystemTick() - t0;   /* with putting it into the ring */
+            g_decN++;
+            g_decSum += g_mvdTicks;
+            g_decAllSum += all;
+            if (g_mvdTicks > g_decMax) g_decMax = g_mvdTicks;
+            if (all > g_decAllMax) g_decAllMax = all;
+        }
+        /* once a minute into the check log (the statistics the PC asks for have a fixed
+           layout: these would change it). Only the log's buffer - no SD card here. */
+        static u64 lastLog = 0;
+        u64 tl = osGetTime();
+        if (!lastLog) lastLog = tl;
+        else if (tl - lastLog >= 60000 && (g_decN || g_superseded))
+        {
+            const u64 perUs = SYSCLOCK_ARM11 / 1000000;
+            u32 n = g_decN ? g_decN : 1;
+            playCheckLog("video: %lu frames decoded, decoder %lu us on average (longest %lu us), with the copy %lu us "
+                         "(longest %lu us); %lu frames given up as the next one began\n",
+                         (unsigned long)g_decN, (unsigned long)(g_decSum / perUs / n), (unsigned long)(g_decMax / perUs),
+                         (unsigned long)(g_decAllSum / perUs / n), (unsigned long)(g_decAllMax / perUs),
+                         (unsigned long)g_superseded);
+            lastLog = tl;
+            g_decN = g_superseded = 0;
+            g_decSum = g_decMax = g_decAllSum = g_decAllMax = 0;
+        }
         if (!ok)
         {
             if (!g_h264Broken) g_stallSince = osGetTime();
