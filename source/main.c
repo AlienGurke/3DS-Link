@@ -3008,7 +3008,47 @@ static int openUdpSocket(u16 port, int rcvbuf)
     addr.sin_port = htons(port);
     bind(fd, (struct sockaddr*)&addr, sizeof(addr));
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    if (rcvbuf) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    if (rcvbuf)
+    {
+        /* The logs said "socket buffer 4 KB" although 128 KB were asked for: the socket
+           service may refuse a size that big, or take it and keep its own. Then the biggest
+           it does take (128, 64, 32, 16 KB); if it reads back none of them, the biggest it
+           said yes to (the reading may be what is wrong). What it answered goes into the
+           check log once, to see what really happens. */
+        char note[160];
+        int len = 0, keep = 0, got = 0, gr = -1;
+        note[0] = '\0';
+        for (int want = rcvbuf; want >= 16 * 1024; want /= 2)
+        {
+            int set = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want));
+            int err = set == 0 ? 0 : errno;
+            got = 0;
+            socklen_t gl = sizeof(got);
+            gr = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+            if (len < (int)sizeof(note) && set == 0)
+                len += snprintf(note + len, sizeof(note) - (size_t)len, "%s%d KB taken, reads %d", len ? ", " : "",
+                                want / 1024, gr == 0 ? got : -1);
+            else if (len < (int)sizeof(note))
+                len += snprintf(note + len, sizeof(note) - (size_t)len, "%s%d KB refused (%d)", len ? ", " : "",
+                                want / 1024, err);
+            if (set == 0 && !keep) keep = want;
+            if (set == 0 && gr == 0 && got >= want / 2) { keep = 0; break; }
+        }
+        if (keep)
+        {
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &keep, sizeof(keep));
+            socklen_t gl = sizeof(got);
+            gr = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+        }
+        if (port == LINK_VIDEO_PORT && gr == 0) g_vidRcvBuf = (u32)got;
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            playCheckLog("socket buffer: port %u: %s; %s%d bytes now\n", (unsigned)port, note,
+                         keep ? "none reads back, kept the biggest taken - " : "", gr == 0 ? got : -1);
+        }
+    }
     return fd;
 }
 
@@ -3831,12 +3871,7 @@ static volatile u32 g_vringHead = 0, g_vringTail = 0;   /* written by receiver /
 static void videoRecvThread(void* arg)
 {
     (void)arg;
-    u32 gen = g_sockGen;
-    {
-        int v = 0;
-        socklen_t l = sizeof(v);
-        if (g_videoFd >= 0 && getsockopt(g_videoFd, SOL_SOCKET, SO_RCVBUF, &v, &l) == 0) g_vidRcvBuf = (u32)v;
-    }
+    u32 gen = g_sockGen;   /* (the buffer size is read in openUdpSocket, also after a restart) */
     while (g_running)
     {
         if (gen != g_sockGen)
