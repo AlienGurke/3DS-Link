@@ -1779,8 +1779,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!makeSdPath(path, sizeof(path), (const char*)payload, h->len))
             return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
         struct stat st;
-        if (stat(path, &st) != 0)
-            return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
+        if (stat(path, &st) != 0)   /* only "not there" counts as absent: an SD error must not look like "no save" */
+            return sendResponse(fd, h, (errno == ENOENT || errno == ENOTDIR) ? LINK_ERR_NOTFOUND : LINK_ERR_IO, NULL, 0);
         LinkStatResp r;
         memset(&r, 0, sizeof(r));
         r.size = (uint64_t)st.st_size;
