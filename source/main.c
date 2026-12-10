@@ -828,6 +828,11 @@ static volatile int g_vidW = 256, g_vidH = 192;
    PC made them, not whenever the WiFi happened to bring them (that looked like micro lags) */
 #define ROT_SLOTS 12   /* (12: room for the "smooth" picture timing, 150 ms at 60 a second plus decoding) */
 static u16 g_rotImage[ROT_SLOTS][LINK_H264_WIDTH * LINK_H264_HEIGHT];
+/* the slot whose g_rotImage holds this picture's bottom screen: itself, or - a picture without
+   one (LINK_FRAME_NOBOTTOM) - the slot of the last bottom screen (instead of copying 150 KB);
+   g_rotImage of a slot without a bottom screen is left as it was */
+static volatile u8 g_rotBottomOf[ROT_SLOTS];
+#define ROT_BOTTOM(slot) g_rotImage[g_rotBottomOf[slot]]
 /* the top screen (LINK_FRAME_TOP), turned like its framebuffer; g_topHas: that picture had it */
 static u16 g_topImage[ROT_SLOTS][LINK_H264_WIDTH * 400];
 static u16 g_topRight[ROT_SLOTS][LINK_H264_WIDTH * 400];   /* the right eye (3D) */
@@ -1019,12 +1024,49 @@ static void loadFavs(void)
     fclose(f);
 }
 
+/* the favourites file is written by the background thread (see playLogThread), like the
+   settings: the main loop never waits for the SD card (seconds while the system writes its
+   Activity Log). The main loop hands over the finished text (g_favsLock). */
+static LightLock g_favsLock;
+static char* g_favsPending = NULL;
+static bool playLogSignalCfg(void);
+
+static void saveFavsPending(void)
+{
+    LightLock_Lock(&g_favsLock);
+    char* text = g_favsPending;
+    g_favsPending = NULL;
+    LightLock_Unlock(&g_favsLock);
+    if (!text) return;
+    FILE* f = fopen(FAVS_PATH, "w");
+    if (f)
+    {
+        fputs(text, f);
+        fclose(f);
+    }
+    free(text);
+}
+
 static void saveFavs(void)
 {
-    FILE* f = fopen(FAVS_PATH, "w");
-    if (!f) return;
-    for (int i = 0; i < g_favCount; i++) fprintf(f, "%s\n", g_favs[i]);
-    fclose(f);
+    size_t len = 1;
+    for (int i = 0; i < g_favCount; i++) len += strlen(g_favs[i]) + 1;
+    char* text = (char*)malloc(len);
+    if (!text) return;
+    size_t used = 0;
+    for (int i = 0; i < g_favCount; i++)
+    {
+        size_t n = strlen(g_favs[i]);
+        memcpy(text + used, g_favs[i], n);
+        used += n;
+        text[used++] = '\n';
+    }
+    text[used] = '\0';
+    LightLock_Lock(&g_favsLock);
+    free(g_favsPending);   /* (an older text not written yet: this one replaces it) */
+    g_favsPending = text;
+    LightLock_Unlock(&g_favsLock);
+    if (!playLogSignalCfg()) saveFavsPending();   /* no background thread: now */
 }
 
 static void toggleFav(const char* name)
@@ -1178,7 +1220,9 @@ static volatile u32 g_instGen = 0;   /* counts the answers: the main loop marks 
 
 static void readInstalled(void)
 {
-    static u64 ids[1024];
+    /* its own buffer: two emulators' server threads can ask at the same time */
+    u64* ids = (u64*)malloc(sizeof(u64) * 1024);
+    if (!ids) return;
     int n = 0;
     bool ok = false;
     SVC_BEGIN();
@@ -1201,19 +1245,25 @@ static void readInstalled(void)
     g_instCount = ok ? n : -1;
     g_instGen++;
     GUNLOCK();
+    free(ids);
 }
 
 /* the "3DS" marks of the list, from what is known to be installed */
 static void markInstalled(void)
 {
+    /* g_lib is the main thread's own; only the installed ids are shared (g_lock): copied out,
+       the comparing (up to 512 x 1024) outside the lock - the input thread takes it every ms */
+    static u64 ids[1024];   /* (main thread only) */
     GLOCK();
+    int n = g_instCount;
+    if (n > 0) memcpy(ids, g_instIds, sizeof(u64) * (size_t)n);
+    GUNLOCK();
     for (int i = 0; i < g_libCount; i++)
     {
         g_lib[i].on3ds = false;
-        for (int j = 0; j < g_instCount; j++)
-            if (g_lib[i].tid == g_instIds[j]) { g_lib[i].on3ds = true; break; }
+        for (int j = 0; j < n; j++)
+            if (g_lib[i].tid == ids[j]) { g_lib[i].on3ds = true; break; }
     }
-    GUNLOCK();
 }
 
 static void takeLibrary(char* text)
@@ -2617,7 +2667,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         int idx = g_rotIdx;
         u32 ts = g_rotSrc[idx];
         memcpy(probe, &ts, 4);
-        memcpy(probe + 4, g_rotImage[idx], sizeof(g_rotImage[0]));
+        memcpy(probe + 4, ROT_BOTTOM(idx), sizeof(g_rotImage[0]));
         return sendResponse(fd, h, LINK_OK, probe, sizeof(probe));
     }
 
@@ -3346,6 +3396,7 @@ static void presentFrame(void)
     int slot = (int)(no % ROT_SLOTS);
     u64 now = osGetTime();
     memcpy(g_rotImage[slot], g_dsBack, sizeof(g_dsBack));
+    g_rotBottomOf[slot] = (u8)slot;
     /* the top screen (tiles): already turned like its framebuffer */
     const u32 layout = g_tileLayout;
     const bool top = (layout & LINK_FRAME_TOP) != 0, stereo = top && (layout & LINK_FRAME_STEREO);
@@ -3535,8 +3586,12 @@ static bool h264Decode(u32 size)
                                 part += sizeof(g_topRight[0]);
                             }
                         }
-                        if (bottom) memcpy(g_rotImage[slot], part, sizeof(g_rotImage[0]));
-                        else memcpy(g_rotImage[slot], g_rotImage[(slot + ROT_SLOTS - 1) % ROT_SLOTS], sizeof(g_rotImage[0]));
+                        if (bottom)
+                        {
+                            memcpy(g_rotImage[slot], part, sizeof(g_rotImage[0]));
+                            g_rotBottomOf[slot] = (u8)slot;
+                        }
+                        else g_rotBottomOf[slot] = g_rotBottomOf[(slot + ROT_SLOTS - 1) % ROT_SLOTS];
                         g_topHas[slot] = top;
                         g_topStereo[slot] = stereo;
                         g_rotMade[slot] = now;
@@ -4482,7 +4537,7 @@ static void drawBottom(bool haveVideo, bool zoom, bool sizeShow)
         if (!haveVideo)
             for (int i = 0; i < 320 * 240; i++) fb[i] = empty;
         else if (g_rotMode)
-            memcpy(fb, g_rotImage[g_rotIdx], sizeof(g_rotImage[0]));   /* H.264: same layout */
+            memcpy(fb, ROT_BOTTOM(g_rotIdx), sizeof(g_rotImage[0]));   /* H.264: same layout */
         else
             for (int x = 0; x < 320; x++)
             {
@@ -5117,6 +5172,7 @@ static void playLogThread(void* arg)
         LightEvent_Wait(&g_playEvent);
         if (g_playQuit) return;
         if (g_cfgDirty) { g_cfgDirty = false; saveConfigNow(); }
+        saveFavsPending();
         if (g_playWant == g_playLogOpen) continue;
         u64 want;
         do
@@ -5957,6 +6013,7 @@ int main(int argc, char** argv)
     LightLock_Init(&g_cmdLock);
     LightLock_Init(&g_acceptLock);
     LightLock_Init(&g_slotLock);
+    LightLock_Init(&g_favsLock);
     static aptHookCookie hookCookie;
     aptHook(&hookCookie, aptHookFunc, NULL);
     /* HOME opens the 3DS Link menu (games never see it); HOME in the menu: the HOME Menu */
@@ -6242,7 +6299,7 @@ int main(int argc, char** argv)
                     /* H.264 from melonDS: the DS picture sits in the middle of the coded
                        3DS screen (turned like the framebuffer) - out into the DS image, so
                        the zoom and the frame work as with tiles */
-                    const u16* rot = g_rotImage[pick];
+                    const u16* rot = ROT_BOTTOM(pick);
                     for (int x = 0; x < 256; x++)
                     {
                         const u16* col = rot + (x + LINK_DS_OFFSET_X) * 240 + (239 - LINK_DS_OFFSET_Y);
