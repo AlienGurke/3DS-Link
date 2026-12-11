@@ -867,6 +867,20 @@ static volatile bool g_clockKnown = false;
 static u32 g_clockBestRtt = 0xFFFFFFFF;
 static u64 g_clockBestAt = 0;
 static volatile u32 g_lagCount = 0, g_lagSum = 0, g_lagMax = 0;
+/* the input round trip, smoothed (us; 0 = none measured yet): how long a frame with a gap
+   waits for packets asked for again (LINK_VIDCAP_NACK) */
+static volatile u32 g_rttAvgUs = 0;
+/* H.264 packets asked for again: the emulator (CI) sends them again (it said so with
+   LINK_CMD_VIDEOCAPS). Asked by the receiver and the decoder, sent by the input thread
+   right after its own packet - the buttons always go first */
+static volatile bool g_nackPeer[2] = { false, false };
+#define NACK_QUEUE 8
+static LightLock g_nackLock;
+static LinkVideoNack g_nackQueue[NACK_QUEUE];
+static volatile int g_nackQueued = 0;
+/* for the check log: requests sent, packets asked for, frames complete only by a packet that
+   came again, frames given up after waiting for one */
+static volatile u32 g_nackSent = 0, g_nackSeqs = 0, g_nackSaved = 0, g_nackGaveUp = 0;
 static inline u32 tickMs(void) { return (u32)(svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000)); }   /* tile packets rebuilt from parity */
 static volatile u32 g_tileShown = 0, g_tileForced = 0;   /* tiles: pictures shown, by the 250 ms safety net */
 static u64 g_vblankTime = 0;   /* when the last screen refresh began (main loop) */
@@ -2682,8 +2696,15 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         /* a new connection: what the tiles mean comes anew with its pictures */
         g_tileBc1 = false;
         g_tileLayout = 0;
+        /* newer PCs say whether they send H.264 packets again when asked (older ones send
+           nothing: never asked then - a frame with a gap would only wait for nothing) */
+        {
+            u32 pcCaps = 0;
+            if (h->len >= 4) memcpy(&pcCaps, payload, 4);
+            if (*ci >= 0) g_nackPeer[*ci] = (pcCaps & LINK_VIDCAP_NACK) != 0;
+        }
         /* then (newer apps) whether the input packets got the WiFi priority (0 = yes) */
-        u32 caps[2] = { (mvdSetup() ? (LINK_VIDCAP_H264 | LINK_VIDCAP_H264_RS | LINK_VIDCAP_TOP) : 0) |
+        u32 caps[2] = { (mvdSetup() ? (LINK_VIDCAP_H264 | LINK_VIDCAP_H264_RS | LINK_VIDCAP_TOP | LINK_VIDCAP_NACK) : 0) |
                             LINK_VIDCAP_TILE_RS | LINK_VIDCAP_TILE_TS | LINK_VIDCAP_ECHO | LINK_VIDCAP_TILE_LZ4 | LINK_VIDCAP_TILE_LZ4X |
                             LINK_VIDCAP_TILE_TOP | LINK_VIDCAP_TILE_BC1,
                         (u32)g_tosResult };
@@ -3299,6 +3320,153 @@ static void noteVideoSeq(u32 seq)
     LightLock_Unlock(&g_ackLock);
 }
 
+/* ---- H.264 packets asked for again (LINK_VIDCAP_NACK) ---- */
+
+/* the active emulator sends packets again when asked */
+static inline bool nackOn(void)
+{
+    return g_nackPeer[CI(g_client)];
+}
+
+/* hand a request to the input thread (it sends it right after its own packet). Never waits:
+   the lock is only held to copy 20 bytes, and a full queue drops the request (the decoder
+   asks once more while it waits, and parity or a key frame still come after that) */
+static void nackPush(u32 seq, u32 mask, u32 frameId, u32 flags)
+{
+    if (!nackOn() || (!mask && !(flags & LINK_NACK_TAIL))) return;
+    LightLock_Lock(&g_nackLock);
+    if (g_nackQueued < NACK_QUEUE)
+    {
+        LinkVideoNack* n = &g_nackQueue[g_nackQueued++];
+        n->magic = LINK_NACK_MAGIC;
+        n->seq = seq;
+        n->mask = mask;
+        n->frameId = frameId;
+        n->flags = flags;
+    }
+    LightLock_Unlock(&g_nackLock);
+}
+
+/* What the receiver has seen of the H.264 stream (only the receiver thread uses it): the
+   newest seq, and of the frame coming in which packets are there - so a gap is asked for
+   the moment the packet behind it arrives, not only once the decoder gets to it */
+#define RX_BITS 192   /* data + parity packets of one frame, at most 160 + 15 */
+static struct
+{
+    bool valid;          /* top is set */
+    u32 top;             /* the newest seq seen */
+    bool open;           /* a frame is being followed */
+    u32 frame, base;     /* its id, the seq of its packet 0 */
+    int k, m;            /* its data / parity packets (-1: not known yet) */
+    u32 have[RX_BITS / 32];
+    int dataN, parN;
+    u32 last;            /* the newest seq of it */
+    u64 lastAt;          /* when a packet of it last came (ms) */
+    bool endSeen;        /* its last parity packet came */
+    bool tailAsked;
+    /* the frame before: up to which seq it went, and whether it could be completed */
+    bool prevKnown, prevFixable;
+    u32 prevEnd;
+} g_rx;
+
+/* enough packets of the frame for the parity to rebuild the rest (or none missing) */
+static inline bool rxFixable(void)
+{
+    return g_rx.k > 0 && g_rx.dataN + g_rx.parN >= g_rx.k;
+}
+
+/* the receiver got an H.264 packet: note it; ask for the packets of a gap at once */
+static void rxH264(const LinkFramePacket* fp)
+{
+    const u32 s = fp->seq;
+    const bool parity = (fp->baseSeq & LINK_H264_PARITY) != 0;
+    const u32 idx = (fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT;
+    int k = -1, m = -1, j = 0;
+    if (parity)
+    {
+        k = (int)((fp->baseSeq >> 8) & 0xFFFF);
+        m = (int)((fp->baseSeq >> 4) & 0xF);
+        j = (int)(fp->baseSeq & 0xF);
+        if (k <= 0 || m <= 0 || j >= m) return;
+    }
+    const u32 base = parity ? s - (u32)(k + j) : s - idx;
+    const u64 now = osGetTime();
+
+    /* the frame */
+    s32 df = (s32)(fp->frameId - g_rx.frame);
+    if (!g_rx.open || df > 0 || df < -1000)
+    {
+        g_rx.prevKnown = g_rx.open && g_rx.k > 0 && g_rx.m >= 0;
+        g_rx.prevFixable = g_rx.open && rxFixable();
+        g_rx.prevEnd = g_rx.base + (u32)(g_rx.k + (g_rx.m > 0 ? g_rx.m : 0)) - 1;
+        g_rx.open = true;
+        g_rx.frame = fp->frameId;
+        g_rx.base = base;
+        g_rx.k = g_rx.m = -1;
+        memset(g_rx.have, 0, sizeof(g_rx.have));
+        g_rx.dataN = g_rx.parN = 0;
+        g_rx.last = s;
+        g_rx.endSeen = g_rx.tailAsked = false;
+        df = 0;
+    }
+    if (df == 0)
+    {
+        u32 off = s - g_rx.base;
+        if (off < RX_BITS && !(g_rx.have[off / 32] & (1u << (off % 32))))
+        {
+            g_rx.have[off / 32] |= 1u << (off % 32);
+            if (parity) g_rx.parN++;
+            else g_rx.dataN++;
+        }
+        if (parity)
+        {
+            g_rx.k = k;
+            g_rx.m = m;
+            if (j == m - 1) g_rx.endSeen = true;
+        }
+        else if (fp->flags & LINK_FRAME_LAST) g_rx.k = (int)idx + 1;
+        if ((s32)(s - g_rx.last) > 0) g_rx.last = s;
+        g_rx.lastAt = now;
+    }
+
+    /* the stream */
+    if (!g_rx.valid) { g_rx.valid = true; g_rx.top = s; return; }
+    s32 d = (s32)(s - g_rx.top);
+    if (d < -4096) { g_rx.top = s; return; }   /* far back: the emulator started over */
+    if (d <= 0) return;   /* came again, or late */
+    const u32 from = g_rx.top + 1;
+    g_rx.top = s;
+    /* far ahead (the emulator started over) or a long dropout: nothing to ask for - a key
+       frame helps more there than 32 packets */
+    if (d == 1 || d > 33) return;
+    u32 mask = 0;
+    for (u32 q = from; q != s; q++)
+    {
+        /* a packet the parity of its frame replaces anyway: not asked for (a lost parity
+           packet of a frame that has all its data, mostly) */
+        bool skip = false;
+        if (df == 0 && (s32)(q - g_rx.base) >= 0) skip = rxFixable();
+        else if (g_rx.prevKnown && (s32)(q - g_rx.prevEnd) <= 0) skip = g_rx.prevFixable;
+        if (!skip) mask |= 1u << (q - from);
+    }
+    if (!mask) return;
+    /* from the first one asked for */
+    u32 first = from;
+    while (!(mask & 1)) { mask >>= 1; first++; }
+    nackPush(first, mask, 0, 0);
+}
+
+/* The end of the frame coming in is missing (no gap shows it: nothing came behind it). The
+   PC sends a frame's packets ~0.5 ms apart - quiet for 4 ms with packets still missing that
+   the parity cannot replace: ask for the rest of it */
+static void rxTailCheck(void)
+{
+    if (!g_rx.open || g_rx.endSeen || g_rx.tailAsked || rxFixable()) return;
+    if (osGetTime() - g_rx.lastAt < 4) return;
+    g_rx.tailAsked = true;
+    nackPush(g_rx.last + 1, 0, g_rx.frame, LINK_NACK_TAIL);
+}
+
 
 /* (2a + b) / 3 per channel (5/6/5 bits), as the PC does it (LINK_VIDCAP_TILE_BC1) */
 static inline u16 bc1Mix(u16 a, u16 b)
@@ -3520,6 +3688,15 @@ static volatile bool g_smoothPic = false;
 static volatile u32 g_paceGen = 0;   /* counts up when the picture timing is switched */
 static u32 g_h264Ts = 0;           /* the PC's time of the frame being received (0 = none) */
 static int g_h264Got = 0, g_h264Total = -1;
+/* packets asked for again (LINK_VIDCAP_NACK): a frame with a gap waits a little for them
+   (g_holdOn, until g_holdUntil) while the next frames' packets wait aside, in order */
+static bool g_holdOn = false;
+static u64 g_holdUntil = 0;
+static bool g_h264Late = false;      /* this frame comes later than it was made to: it waited
+                                        for a packet asked for again, or behind one that did */
+static bool g_h264Refilled = false;  /* a packet of it came after newer ones (asked for again) */
+static bool g_h264FromStash = false; /* the packet handed over waited aside */
+static u32 g_h264TopSeq = 0;         /* the newest seq of this frame */
 static u32 g_h264Size = 0;
 
 /* When to show a picture the PC made at `ts` (its clock, ms) and that is decoded now. The
@@ -3675,7 +3852,7 @@ static bool h264Decode(u32 size)
                         g_rotMade[slot] = now;
                         static u32 lastTs = 0;   /* the same picture again: at once */
                         g_rotDue[slot] = g_h264Ts && g_h264Ts == lastTs ? now
-                                       : rotDue(g_h264Ts, now, g_h264Key || g_h264FrameRepaired);
+                                       : rotDue(g_h264Ts, now, g_h264Key || g_h264FrameRepaired || g_h264Late);
                         lastTs = g_h264Ts;
                         g_rotSrc[slot] = g_h264Ts;
                         __sync_synchronize();
@@ -3820,6 +3997,7 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
                 g_superseded++;
             }
             g_h264Open = false;
+            g_holdOn = false;
         }
     }
     if (!g_h264Open && fp->frameId != g_h264Frame)
@@ -3834,6 +4012,10 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264Size = 0;
         g_h264SeqKnown = false;
         g_h264FrameRepaired = false;
+        /* (a frame that waited aside behind one that waited for a packet comes late too) */
+        g_h264Late = g_h264FromStash;
+        g_h264Refilled = false;
+        g_h264TopSeq = fp->seq;
         g_h264Key = (fp->flags & LINK_FRAME_KEY) != 0;
         g_h264Layout = fp->flags & (LINK_FRAME_TOP | LINK_FRAME_STEREO | LINK_FRAME_NOBOTTOM);
     }
@@ -3860,6 +4042,9 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         if (idx >= H264_MAX_PARTS || len > avail || len > LINK_H264_PART) return;
         if (!g_h264Have[idx])
         {
+            /* it fills a gap behind newer packets of the frame: asked for again (or the WiFi
+               swapped two) - the frame comes later than usual */
+            if ((s32)(fp->seq - g_h264TopSeq) < 0) { g_h264Refilled = true; g_h264Late = true; }
             u8* dst = g_h264Buf + idx * LINK_H264_PART;
             memcpy(dst, data, len);
             if (len < LINK_H264_PART) memset(dst + len, 0, LINK_H264_PART - len);   /* for the parity */
@@ -3875,13 +4060,18 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
             g_h264LastLen = len;
         }
     }
+    if ((s32)(fp->seq - g_h264TopSeq) > 0) g_h264TopSeq = fp->seq;
     if (g_h264Total > 0 && g_h264Got < g_h264Total) h264Repair();
     if (g_h264Total > 0 && g_h264Got >= g_h264Total && g_h264Size > 0)
     {
         g_h264Open = false;
+        /* complete after a packet asked for again came (instead of being given up) */
+        const bool saved = (g_holdOn || g_h264Refilled) && nackOn();
+        g_holdOn = false;
         /* a frame got lost: wait for a key frame - or, if glitches are allowed, decode on
            (the picture is slightly wrong where it moved until the key frame arrives) */
         if (g_h264Broken && !g_h264Key && !(g_allowGlitch && g_h264Clean)) { g_h264Dropped++; return; }
+        if (saved) g_nackSaved++;
         if (g_h264Broken && !g_h264Key) g_h264Glitched++;
         g_mvdTicks = 0;
         g_decInRing = 0;
@@ -3908,12 +4098,17 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
             const u64 perUs = SYSCLOCK_ARM11 / 1000000;
             u32 n = g_decN ? g_decN : 1;
             playCheckLog("video: %lu frames decoded, decoder %lu us on average (longest %lu us), with the copy %lu us "
-                         "(longest %lu us); %lu frames given up as the next one began\n",
+                         "(longest %lu us); %lu frames given up as the next one began; packets asked for again: "
+                         "%s%lu requests (%lu packets), frames complete by a packet that came again %lu, given up "
+                         "after waiting %lu, round trip %lu us\n",
                          (unsigned long)g_decN, (unsigned long)(g_decSum / perUs / n), (unsigned long)(g_decMax / perUs),
                          (unsigned long)(g_decAllSum / perUs / n), (unsigned long)(g_decAllMax / perUs),
-                         (unsigned long)g_superseded);
+                         (unsigned long)g_superseded, nackOn() ? "" : "(not by this PC) ",
+                         (unsigned long)g_nackSent, (unsigned long)g_nackSeqs, (unsigned long)g_nackSaved,
+                         (unsigned long)g_nackGaveUp, (unsigned long)g_rttAvgUs);
             lastLog = tl;
             g_decN = g_superseded = 0;
+            g_nackSent = g_nackSeqs = g_nackSaved = g_nackGaveUp = 0;
             g_decSum = g_decMax = g_decAllSum = g_decAllMax = 0;
         }
         if (!ok)
@@ -3994,6 +4189,13 @@ static void videoRecvThread(void* arg)
                         g_rttCount++;
                         g_rttSumUs += (u32)us;
                         if (us > g_rttMaxUs) g_rttMaxUs = (u32)us;
+                        /* smoothed, for how long a frame waits for packets asked for again
+                           (one held-up echo must not stretch it much: capped at 50 ms) */
+                        {
+                            u32 u = us > 50000 ? 50000 : (u32)us;
+                            u32 a = g_rttAvgUs;
+                            g_rttAvgUs = a ? (a * 7 + u) / 8 : u;
+                        }
                         if (n == 16)
                         {
                             /* the PC's clock at about half the round trip: their offset. The
@@ -4044,6 +4246,9 @@ static void videoRecvThread(void* arg)
                     newest = fp.frameId;
                     haveNewest = true;
                 }
+                /* a gap in the H.264 packets: asked for again at once (also when this one
+                   is dropped below - asking for more would not help there) */
+                if (fp.magic == LINK_H264_MAGIC) rxH264(&fp);
                 if (full) { g_vidOverruns++; continue; }   /* the decoder is far behind */
                 if (fp.magic == LINK_H264_MAGIC || tiles) noteVideoSeq(fp.seq);
             }
@@ -4053,6 +4258,7 @@ static void videoRecvThread(void* arg)
             pushed = true;
         }
         if (pushed) LightEvent_Signal(&g_vringEvent);   /* the decoder at once, not at its next look */
+        rxTailCheck();
         /* nothing (more) there: sleep in our own thread (never block inside the
            shared socket service, see sendAll). 0.5 ms while pictures come (within the last
            second), else 5 ms: each look is a question to the socket service, which all the
@@ -4206,6 +4412,121 @@ static void tileRepair(u32 seqBase)
     }
 }
 
+/* ---- H.264: a frame with a gap waits for the packets asked for again ----
+   Before, a frame was given up the moment the next frame's first packet came, and the
+   picture stood until a key frame (40-160 ms, every ~30 s in 60 fps games). Now, if the PC
+   sends packets again (LINK_VIDCAP_NACK), it waits a little longer: the packets of the next
+   frames wait aside meanwhile (in order - frames are decoded one after the other), the ones
+   of the waiting frame itself go in at once. */
+#define STASH 192   /* packets that can wait aside (more: the waiting frame is given up) */
+static u8 g_stash[STASH][VSLOT];
+static u16 g_stashLen[STASH];      /* 0: taken already */
+static int g_stashN = 0;           /* entries, in the order they came */
+static int g_stashFirst = 0;       /* the ones before it are all taken */
+static u32 g_holdFrame = 0;        /* the frame that waits, or waited (it never waits twice) */
+static bool g_holdDone = false;
+static u64 g_holdAskAt = 0;        /* when to ask once more (the request or the answer got lost) */
+static bool g_holdAsked = false;
+static bool g_holdScan = false;    /* packets of the waiting frame among the ones aside: take them */
+
+/* how long a frame waits: about three round trips (the request, the PC's answer, room for a
+   late one), 15 to 30 ms - well inside the display's own wait for late pictures (rotDue: at
+   most 50 ms), so the pacing is not thrown off */
+static u32 holdMs(void)
+{
+    u32 r = (g_rttAvgUs + 999) / 1000;
+    u32 ms = g_rttAvgUs ? 3 * r + 5 : 25;
+    return ms < 15 ? 15 : ms > 30 ? 30 : ms;
+}
+
+static void stashClear(void)
+{
+    g_stashN = g_stashFirst = 0;
+}
+
+static inline int stashFree(void)
+{
+    return STASH - (g_stashN - g_stashFirst);
+}
+
+static bool stashAdd(const u8* p, size_t n)
+{
+    if (g_stashN == STASH && g_stashFirst > 0)
+    {
+        /* (rare: only while one waits behind another) */
+        int keep = g_stashN - g_stashFirst;
+        memmove(g_stash[0], g_stash[g_stashFirst], (size_t)keep * VSLOT);
+        memmove(g_stashLen, g_stashLen + g_stashFirst, (size_t)keep * sizeof(g_stashLen[0]));
+        g_stashN = keep;
+        g_stashFirst = 0;
+    }
+    if (g_stashN >= STASH) return false;
+    memcpy(g_stash[g_stashN], p, n);
+    g_stashLen[g_stashN] = (u16)n;
+    g_stashN++;
+    return true;
+}
+
+static void stashTake(int i)
+{
+    g_stashLen[i] = 0;
+    while (g_stashFirst < g_stashN && !g_stashLen[g_stashFirst]) g_stashFirst++;
+    if (g_stashFirst == g_stashN) stashClear();
+}
+
+/* A packet of a newer frame came while the current one still misses packets. True: it waits
+   aside (the current frame waits for packets asked for again); false: on as before (the
+   frame is given up by h264Packet if still open) */
+static bool h264Wait(const LinkFramePacket* fp)
+{
+    if (g_h264Reset) { stashClear(); g_holdOn = false; return false; }   /* (h264Packet starts anew) */
+    if (!g_h264Open || !nackOn()) return false;
+    s32 d = (s32)(fp->frameId - g_h264Frame);
+    if (d <= 0 || d > 1000) return false;
+    if (!g_holdOn)
+    {
+        if (g_holdDone && g_holdFrame == g_h264Frame) return false;   /* it waited already */
+        u64 now = osGetTime();
+        u32 hold = holdMs();
+        u32 r = (g_rttAvgUs + 999) / 1000;
+        u32 ask = g_rttAvgUs ? 2 * r + 2 : 12;
+        if (ask < 8) ask = 8;
+        g_holdOn = true;
+        g_holdDone = true;
+        g_holdFrame = g_h264Frame;
+        g_holdUntil = now + hold;
+        g_holdAskAt = now + ask;
+        /* (asking again only makes sense if the answer can still come in time) */
+        g_holdAsked = ask + (r ? r : 8) + 2 > hold;
+        g_holdScan = true;
+        g_h264Late = true;   /* not counted for the display's wait (rotDue) */
+    }
+    return true;
+}
+
+/* the second (and last) round: ask for what the waiting frame still misses. The receiver
+   asked the first time, the moment it saw the gap */
+static void h264AskAgain(void)
+{
+    g_holdAsked = true;
+    if (!g_h264SeqKnown) return;
+    int hi = -1;   /* the last data packet there */
+    for (int i = 0; i < H264_MAX_PARTS; i++)
+        if (g_h264Have[i]) hi = i;
+    int k = g_h264Total > 0 ? g_h264Total : hi + 1;
+    u32 first = 0, mask = 0;
+    bool any = false;
+    for (int i = 0; i < k; i++)
+    {
+        if (g_h264Have[i]) continue;
+        if (!any) { first = (u32)i; any = true; }
+        if ((u32)i - first < 32) mask |= 1u << ((u32)i - first);
+    }
+    if (any) nackPush(g_h264SeqBase + first, mask, 0, 0);
+    /* how many packets it has is not known: the rest of it too */
+    if (g_h264Total <= 0) nackPush(g_h264SeqBase + (u32)(hi + 1), 0, g_h264Frame, LINK_NACK_TAIL);
+}
+
 static void videoThread(void* arg)
 {
     (void)arg;
@@ -4214,12 +4535,48 @@ static void videoThread(void* arg)
     while (g_running)
     {
         ssize_t n = 0;
-        u32 tail = g_vringTail;
-        if (tail != __atomic_load_n(&g_vringHead, __ATOMIC_ACQUIRE))
+        int fromStash = -1;
+        if (g_holdOn)
         {
-            n = g_vringLen[tail];
-            memcpy(buf, g_vring[tail], (size_t)n);
-            __atomic_store_n(&g_vringTail, (tail + 1) % VRING, __ATOMIC_RELEASE);
+            u64 now = osGetTime();
+            /* the time is over, or no room for what comes meanwhile: the frame is given up
+               (as before, only later) - the ones aside follow */
+            if (now >= g_holdUntil || stashFree() == 0) { g_holdOn = false; g_nackGaveUp++; }
+            else if (!g_holdAsked && now >= g_holdAskAt) h264AskAgain();
+        }
+        if (g_holdOn && g_holdScan)
+        {
+            /* packets of the waiting frame that came in among the ones aside (it waited
+               before: a packet asked for again came behind the next frame's): in at once */
+            g_holdScan = false;
+            for (int i = g_stashFirst; i < g_stashN && g_holdOn && !g_h264Reset; i++)
+            {
+                if (!g_stashLen[i]) continue;
+                LinkFramePacket sp;
+                memcpy(&sp, g_stash[i], sizeof(sp));
+                if ((s32)(sp.frameId - g_h264Frame) > 0) continue;
+                int len = g_stashLen[i];
+                stashTake(i);
+                h264Packet(&sp, g_stash[i] + sizeof(sp), (size_t)len - sizeof(sp));
+            }
+            continue;
+        }
+        if (!g_holdOn && g_stashN > g_stashFirst)
+        {
+            /* the ones that waited aside first, in the order they came */
+            fromStash = g_stashFirst;
+            n = g_stashLen[fromStash];
+            memcpy(buf, g_stash[fromStash], (size_t)n);
+        }
+        else
+        {
+            u32 tail = g_vringTail;
+            if (tail != __atomic_load_n(&g_vringHead, __ATOMIC_ACQUIRE))
+            {
+                n = g_vringLen[tail];
+                memcpy(buf, g_vring[tail], (size_t)n);
+                __atomic_store_n(&g_vringTail, (tail + 1) % VRING, __ATOMIC_RELEASE);
+            }
         }
         if (n <= 0)
         {
@@ -4232,9 +4589,18 @@ static void videoThread(void* arg)
                 g_tfLastPresent = osGetTime();
             }
             /* woken by the receiver as soon as packets are there; the 5 ms only for the
-               safety net above (big transfer: the receiver stands still anyway) */
+               safety net above (big transfer: the receiver stands still anyway) - and while a
+               frame waits for packets asked for again, until its time is over */
+            s64 waitNs = 5000000;
+            if (g_holdOn)
+            {
+                u64 now = osGetTime();
+                u64 until = !g_holdAsked && g_holdAskAt < g_holdUntil ? g_holdAskAt : g_holdUntil;
+                s64 left = until > now ? (s64)(until - now) * 1000000 : 0;
+                if (left < waitNs) waitNs = left > 500000 ? left : 500000;
+            }
             if (g_bulkActive) svcSleepThread(20000000);
-            else LightEvent_WaitTimeout(&g_vringEvent, 5000000);
+            else LightEvent_WaitTimeout(&g_vringEvent, waitNs);
             continue;
         }
         if ((size_t)n < sizeof(LinkFramePacket)) continue;
@@ -4242,9 +4608,21 @@ static void videoThread(void* arg)
         memcpy(&fp, buf, sizeof(fp));
         if (fp.magic == LINK_H264_MAGIC)
         {
+            if (g_mvdReady && h264Wait(&fp))
+            {
+                /* it waits aside (one taken from there stays where it is, first in line) */
+                if (fromStash < 0 && !stashAdd(buf, (size_t)n)) g_vidOverruns++;   /* (cannot happen: room is checked above) */
+                continue;
+            }
+            if (fromStash >= 0) stashTake(fromStash);
+            g_h264FromStash = fromStash >= 0;
             if (g_mvdReady) h264Packet(&fp, buf + sizeof(fp), (size_t)n - sizeof(fp));
+            g_h264FromStash = false;
             continue;
         }
+        /* no H.264 any more (tiles): whatever waited aside belongs to a picture gone by */
+        if (g_stashN) stashClear();
+        g_holdOn = false;
         if (fp.magic == LINK_TILEPAR_MAGIC)
         {
             /* parity for the tiles of frame fp.frameId */
@@ -4581,6 +4959,29 @@ static void inputThread(void* arg)
                 sendto(g_udpFd, &p, sizeof(p), 0, (struct sockaddr*)&peer, sizeof(peer));
                 lastSent = p;
                 lastSendTime = now;
+            }
+        }
+        /* H.264 packets the picture asks for again: right after the buttons (never before
+           them, never instead of them), at most 1 ms after they were asked for */
+        /* (only if the lock is free: the decoder, below the main thread, may hold it for a
+           moment - then the next round, 1 ms later) */
+        if (g_nackQueued && LightLock_TryLock(&g_nackLock) == 0)
+        {
+            LinkVideoNack q[NACK_QUEUE];
+            int nq;
+            nq = g_nackQueued;
+            memcpy(q, g_nackQueue, sizeof(q[0]) * (size_t)nq);
+            g_nackQueued = 0;
+            LightLock_Unlock(&g_nackLock);
+            if (havePeer && !g_bulkActive)
+            {
+                g_inputStage = "asking for picture packets";
+                for (int i = 0; i < nq; i++)
+                {
+                    sendto(g_udpFd, &q[i], sizeof(q[i]), 0, (struct sockaddr*)&peer, sizeof(peer));
+                    g_nackSent++;
+                    g_nackSeqs += (u32)__builtin_popcount(q[i].mask);
+                }
             }
         }
 
@@ -6136,6 +6537,7 @@ int main(int argc, char** argv)
     svcOpenAll();
     LightLock_Init(&g_lock);
     LightLock_Init(&g_ackLock);
+    LightLock_Init(&g_nackLock);
     LightLock_Init(&g_cmdLock);
     LightLock_Init(&g_acceptLock);
     LightLock_Init(&g_slotLock);
