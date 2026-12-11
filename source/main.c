@@ -849,6 +849,14 @@ static volatile bool g_topRefresh = false;   /* after HOME Menu / sleep: the top
 static volatile u16 g_h264Layout = 0;     /* LINK_FRAME_TOP / STEREO / NOBOTTOM of the frame */
 static volatile int g_rotIdx = 0;          /* the slot on the screen */
 static volatile u32 g_rotWritten = 0;      /* pictures decoded; picture n is in slot n % ROT_SLOTS */
+/* the number of the picture on the screen (main loop). The decoder never writes picture
+   g_rotShownNo + ROT_SLOTS or later: its slot is the one on the screen (and the pictures
+   in between are still waiting). Such a picture is dropped instead (g_rotDropped) - with
+   "smooth" up to 9 pictures wait, and a burst of decoded pictures during one long round of
+   the main loop would else be written over the picture being copied to the screen */
+static volatile u32 g_rotShownNo = 0;
+static volatile u32 g_rotDropped = 0;
+#define ROT_FULL(no) ((u32)(no) - g_rotShownNo >= ROT_SLOTS)
 static volatile u64 g_rotDue[ROT_SLOTS];   /* when to show it (osGetTime) */
 static volatile u64 g_rotMade[ROT_SLOTS];  /* when it was decoded */
 static volatile u32 g_rotSrc[ROT_SLOTS];   /* the PC's time of it (0 = unknown) */
@@ -3640,6 +3648,7 @@ static void presentFrame(void)
 {
     /* into the same ring as the H.264 pictures: the main loop shows it when due */
     u32 no = g_rotWritten + 1;
+    if (ROT_FULL(no)) { g_rotDropped++; return; }   /* (the ring is full: see g_rotShownNo) */
     int slot = (int)(no % ROT_SLOTS);
     u64 now = osGetTime();
     memcpy(g_rotImage[slot], g_dsBack, sizeof(g_dsBack));
@@ -3829,8 +3838,10 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
         }
         else if (hi > cur) cur += hi - cur > 2 ? 2 : hi - cur;
         else if (hi < cur) cur -= 1;
-        /* (a lower cap than the wait had - smooth after the pictures came twice as often) */
-        if (cur > lo + cap) cur = lo + cap;
+        /* (a lower cap than the wait had - smooth after the pictures came twice as often;
+           only smooth: its cap follows the picture interval, the others' cap is fixed and
+           their wait moves as on 06.12.) */
+        if (g_smoothPic && cur > lo + cap) cur = lo + cap;
     }
     g_rotWaitNow = cur > rel ? cur - rel : 0;
     /* A picture far "earlier" than all before it: the emulator's time jumped ahead of the
@@ -3849,6 +3860,7 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
         n = 1;
         cur = 0;
         g_rotRebase++;
+        g_rotWaitNow = 0;
         return now;
     }
     return cur > rel ? now + (u64)(cur - rel) : now;
@@ -3899,6 +3911,7 @@ static bool h264Decode(u32 size)
                         GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * height * 2);
                         if (g_mvdSkipOut) { g_mvdSkipOut = false; goto nextNal; }
                         u32 no = g_rotWritten + 1;
+                        if (ROT_FULL(no)) { g_rotDropped++; goto nextNal; }   /* (see g_rotShownNo) */
                         int slot = (int)(no % ROT_SLOTS);
                         u64 now = osGetTime();
                         /* the parts one after the other: top (left eye, right eye), bottom */
@@ -4222,10 +4235,10 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
                interval; how often the ring was full, the lock moved earlier, the timing
                started over) - to tell the settings apart in later logs */
             playCheckLog("video: picture timing %s, wait %ld ms, pictures %lu ms apart; ring full %lu, moved earlier %lu, "
-                         "started over %lu\n", g_smoothPic ? "smooth" : g_fastPic ? "fast" : "even",
+                         "started over %lu, dropped (ring) %lu\n", g_smoothPic ? "smooth" : g_fastPic ? "fast" : "even",
                          (long)g_rotWaitNow, (unsigned long)g_rotIvl, (unsigned long)g_rotQueueFull,
-                         (unsigned long)g_rotAdvances, (unsigned long)g_rotRebase);
-            g_rotQueueFull = g_rotAdvances = 0;
+                         (unsigned long)g_rotAdvances, (unsigned long)g_rotRebase, (unsigned long)g_rotDropped);
+            g_rotQueueFull = g_rotAdvances = g_rotDropped = 0;
             lastLog = tl;
             g_decN = g_superseded = 0;
             g_nackSent = g_nackSeqs = g_nackSaved = g_nackGaveUp = 0;
@@ -6949,7 +6962,7 @@ int main(int argc, char** argv)
             const u64 mEarly = paceFast ? 42 : 25, mBehind = paceFast ? 8 : 25;
             const u64 mOverdue = paceFast ? 33 : 50, mNoLock = paceFast ? 25 : 8;
             const u32 queueMax = paceFast ? 3 : ROT_SLOTS - 3;
-            if (w - shownNo > 1000) shownNo = w - 1;   /* restarted */
+            if (w - shownNo > 1000) g_rotShownNo = shownNo = w - 1;   /* restarted */
             u32 first = shownNo + 1;
             if (w >= ROT_SLOTS - 1 && first < w - (ROT_SLOTS - 2)) first = w - (ROT_SLOTS - 2);
             int pick = -1;
@@ -6981,7 +6994,13 @@ int main(int argc, char** argv)
                    newest of them at once, not one per refresh - that looked like a short fast
                    forward after each pause */
                 if (due + mOverdue < now) ok = true;
-                if (ok || w - shownNo >= queueMax) { pick = slot; pickNo = no; pickForced = !ok; }
+                /* the ring full: even and fast show the newest at once (as always); smooth the
+                   oldest waiting one - the newest jumped over up to 8 pictures and then stood
+                   for the whole wait (~130 ms) until the next was due; the oldest keeps every
+                   picture, one per refresh, until the wait has come down (later pictures that
+                   are due still take its place) */
+                if (ok) { pick = slot; pickNo = no; pickForced = false; }
+                else if (w - shownNo >= queueMax && (!paceSmooth || pick < 0)) { pick = slot; pickNo = no; pickForced = true; }
             }
             if (pick >= 0 && pickForced) g_rotQueueFull++;   /* (check log) */
             if (pick >= 0)
@@ -7040,6 +7059,8 @@ int main(int argc, char** argv)
                 }
                 g_rotIdx = pick;
                 shownNo = pickNo;
+                __sync_synchronize();
+                g_rotShownNo = pickNo;   /* (after g_rotIdx: the decoder may now fill the slot before) */
                 newPicture = true;
                 if (!g_rotMode) memcpy(g_dsImage, g_rotImage[pick], sizeof(g_dsImage));   /* tiles */
                 else if (g_vidW != 320)
