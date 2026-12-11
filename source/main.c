@@ -899,6 +899,7 @@ static u8* g_mvdIn = NULL;                /* linear memory: one NAL unit */
 static u8* g_mvdOut = NULL;               /* linear memory: the decoded picture */
 static MVDSTD_Config g_mvdConfig;
 static volatile bool g_h264Reset = false;   /* server thread -> video thread */
+static volatile bool g_rxReset = false;     /* server thread -> receiver: another stream (rxH264) */
 static volatile u32 g_vidOverruns = 0, g_vidRcvBuf = 0;
 /* freezes: from a lost frame until the next key frame was shown */
 static volatile u32 g_stallCount = 0, g_stallTotalMs = 0, g_stallMaxMs = 0;
@@ -982,6 +983,7 @@ static void switchActive(u32 client)
     GUNLOCK();
     setVideoGeometry(client);
     g_h264Reset = true;
+    g_rxReset = true;
     g_lastVideoTime = 0;
     g_clientChanged = true;
 }
@@ -1770,6 +1772,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 if (client == g_client)
                 {
                     g_h264Reset = true;   /* a new emulator session: its frame numbers start anew */
+                    g_rxReset = true;
                     setVideoGeometry(client);
                     g_lastVideoTime = 0;
                     g_tcpConnected = true;
@@ -3378,6 +3381,13 @@ static inline bool rxFixable(void)
 /* the receiver got an H.264 packet: note it; ask for the packets of a gap at once */
 static void rxH264(const LinkFramePacket* fp)
 {
+    /* another emulator's stream (switched, or a new session): its seqs and frames are its
+       own - judged against the old one's, a gap could go unnoticed for thousands of packets */
+    if (g_rxReset)
+    {
+        g_rxReset = false;
+        memset(&g_rx, 0, sizeof(g_rx));
+    }
     const u32 s = fp->seq;
     const bool parity = (fp->baseSeq & LINK_H264_PARITY) != 0;
     const u32 idx = (fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT;
@@ -3461,7 +3471,7 @@ static void rxH264(const LinkFramePacket* fp)
    the parity cannot replace: ask for the rest of it */
 static void rxTailCheck(void)
 {
-    if (!g_rx.open || g_rx.endSeen || g_rx.tailAsked || rxFixable()) return;
+    if (g_rxReset || !g_rx.open || g_rx.endSeen || g_rx.tailAsked || rxFixable()) return;   /* (the old stream's frame) */
     if (osGetTime() - g_rx.lastAt < 4) return;
     g_rx.tailAsked = true;
     nackPush(g_rx.last + 1, 0, g_rx.frame, LINK_NACK_TAIL);
@@ -3979,12 +3989,13 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264Open = false;
         g_h264Broken = true;   /* the decoder needs a key frame first */
         g_h264Clean = false;
+        g_holdOn = false;
     }
     if (g_h264Open || g_h264Frame != 0)
     {
         s32 d = (s32)(fp->frameId - g_h264Frame);
         /* far back: Azahar was restarted and counts from 1 again */
-        if (d < -1000) { g_h264Frame = 0; g_h264Open = false; g_h264Broken = true; g_h264Clean = false; d = 1; }
+        if (d < -1000) { g_h264Frame = 0; g_h264Open = false; g_h264Broken = true; g_h264Clean = false; g_holdOn = false; d = 1; }
         if (d < 0) return;   /* a late packet of an older frame */
         if (d > 0)
         {
