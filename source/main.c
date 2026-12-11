@@ -3545,11 +3545,12 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
     gen = g_paceGen;
     if (!have || restart || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
     /* 97 of 100 recent pictures were here by then (tiles vary more in size than H.264);
-       fast: 75 of 100. Never more than a refresh extra (it was 50 ms, 20 fast): what is
-       later than that shows a refresh late instead of holding every picture back. Smooth
-       waits out the WiFi's pauses on purpose (up to 150 ms). */
+       fast: 75 of 100. At most 50 ms extra (fast 20, smooth 150 - it waits out the WiFi's
+       pauses on purpose). (A cap of one refresh was tried 11.12.: pictures later than that
+       stood 3 refreshes, the next 1 - the user felt it: even 30 fps matter more than a few ms.
+       Key frames and repaired frames stay out of the count, so the wait stays small.) */
     const int pct = g_smoothPic ? 99 : g_fastPic ? 75 : 97;
-    const s32 cap = g_smoothPic ? 150 : 17;
+    const s32 cap = g_smoothPic ? 150 : g_fastPic ? 20 : 50;
     static s32 cur;
     /* (if nearly every frame is "odd" - lossy WiFi, every frame repaired - they are counted
        after all: else the wait would stand still at whatever it was) */
@@ -6347,9 +6348,10 @@ int main(int argc, char** argv)
         {
             static u32 shownNo = 0, prevSrc = 0;
             static u64 prevShown = 0;
-            /* if the last pictures each waited clearly beyond their due time, the lock to the
+            /* if every picture lately waited clearly beyond its due time, the lock to the
                refreshes sits a refresh too late: move it one earlier (less delay) */
-            static int heldRun = 0;
+            static s32 heldMin = 0x7FFFFFFF;
+            static int heldN = 0;
             static bool advance = false;
             u32 w = g_rotWritten;
             __sync_synchronize();
@@ -6414,15 +6416,20 @@ int main(int argc, char** argv)
                 {
                     if (src && prevSrc)
                     {
-                        /* Three pictures in a row shown more than 14 ms after they were due:
-                           the next one a refresh earlier (one shorter gap, a tiny hitch). It
-                           took all of 120 pictures (4 s) before - one late picture (a key
-                           frame) put every later one a refresh behind, and with the WiFi's
-                           ups and downs it hardly ever came back. */
+                        /* All of the last 60 pictures (2 s at 30 fps) shown more than 20 ms
+                           after they were due: the next one a refresh earlier (one shorter
+                           gap). (Three in a row was tried 11.12.: it moved every few pictures,
+                           each move a 1-refresh gap next to a 3-refresh one - uneven 30 fps the
+                           user felt. 120 pictures before that came back too seldom.) */
                         s32 held = (s32)(now - g_rotDue[pick]);
-                        heldRun = held > 14 ? heldRun + 1 : 0;
-                        advance = heldRun >= 3;
-                        if (advance) heldRun = 0;
+                        if (held < heldMin) heldMin = held;
+                        if (++heldN >= 60)
+                        {
+                            advance = heldMin > 20;
+                            heldMin = 0x7FFFFFFF;
+                            heldN = 0;
+                        }
+                        else advance = false;
                     }
                     prevSrc = src;
                     prevShown = now;
