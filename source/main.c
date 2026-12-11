@@ -3366,7 +3366,8 @@ static struct
     u32 last;            /* the newest seq of it */
     u64 lastAt;          /* when a packet of it last came (ms) */
     bool endSeen;        /* its last parity packet came */
-    bool tailAsked;
+    int tailAsks;        /* the rest of it asked for (rxTailCheck) */
+    u32 tailLast;        /* ... when `last` was this */
     /* the frame before: up to which seq it went, and whether it could be completed */
     bool prevKnown, prevFixable;
     u32 prevEnd;
@@ -3416,7 +3417,8 @@ static void rxH264(const LinkFramePacket* fp)
         memset(g_rx.have, 0, sizeof(g_rx.have));
         g_rx.dataN = g_rx.parN = 0;
         g_rx.last = s;
-        g_rx.endSeen = g_rx.tailAsked = false;
+        g_rx.endSeen = false;
+        g_rx.tailAsks = 0;
         df = 0;
     }
     if (df == 0)
@@ -3467,13 +3469,24 @@ static void rxH264(const LinkFramePacket* fp)
 }
 
 /* The end of the frame coming in is missing (no gap shows it: nothing came behind it). The
-   PC sends a frame's packets ~0.5 ms apart - quiet for 4 ms with packets still missing that
-   the parity cannot replace: ask for the rest of it */
+   PC sends a frame's packets ~0.5 ms apart - quiet for 8 ms with packets still missing that
+   the parity cannot replace: ask for the rest of it. Only for the newest frame (a packet of
+   the next one starts that, and its gap asks for what this one lacks), and not if its last
+   parity packet came (then nothing is missing at its end) or it can be completed already.
+   4 ms was too short: the check log showed 250-700 such requests a minute with nothing lost
+   - a frame's packets do stop for a few ms now and then (the PC's sender held up, then
+   catching up; the WiFi handing them over in bursts) - and the PC sent ~10 packets again
+   for each, all of them there already. Asked once more (at most) if packets of it came
+   after that and it is still short again: the PC sends only the ones it thinks the 3DS
+   should have had by then */
+#define RX_TAIL_QUIET_MS 8
 static void rxTailCheck(void)
 {
-    if (g_rxReset || !g_rx.open || g_rx.endSeen || g_rx.tailAsked || rxFixable()) return;   /* (the old stream's frame) */
-    if (osGetTime() - g_rx.lastAt < 4) return;
-    g_rx.tailAsked = true;
+    if (g_rxReset || !g_rx.open || g_rx.endSeen || rxFixable()) return;   /* (the old stream's frame) */
+    if (g_rx.tailAsks >= 2 || (g_rx.tailAsks && (s32)(g_rx.last - g_rx.tailLast) <= 0)) return;
+    if (osGetTime() - g_rx.lastAt < RX_TAIL_QUIET_MS) return;
+    g_rx.tailAsks++;
+    g_rx.tailLast = g_rx.last;
     nackPush(g_rx.last + 1, 0, g_rx.frame, LINK_NACK_TAIL);
 }
 
@@ -3702,6 +3715,12 @@ static int g_h264Got = 0, g_h264Total = -1;
    (g_holdOn, until g_holdUntil) while the next frames' packets wait aside, in order */
 static bool g_holdOn = false;
 static u64 g_holdUntil = 0;
+static u32 g_holdFrame = 0;        /* the frame that waits, or waited (it never waits twice) */
+/* (the frame that waits never came at all - its packets asked for are the ones between the
+   frame before it and the one after it: g_holdMissFrom, g_holdMissN of them) */
+static bool g_holdMissing = false;
+static u32 g_holdMissFrom = 0;
+static int g_holdMissN = 0;
 static bool g_h264Late = false;      /* this frame comes later than it was made to: it waited
                                         for a packet asked for again, or behind one that did */
 static bool g_h264Refilled = false;  /* a packet of it came after newer ones (asked for again) */
@@ -3997,6 +4016,9 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         /* far back: Azahar was restarted and counts from 1 again */
         if (d < -1000) { g_h264Frame = 0; g_h264Open = false; g_h264Broken = true; g_h264Clean = false; g_holdOn = false; d = 1; }
         if (d < 0) return;   /* a late packet of an older frame */
+        /* (the frame that never came, waited for: it is here now, the wait goes on until
+           it is complete) */
+        const bool awaited = g_holdOn && g_holdMissing && fp->frameId == g_holdFrame;
         if (d > 0)
         {
             if (g_h264Open)
@@ -4007,8 +4029,19 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
                 g_h264Dropped++;
                 g_superseded++;
             }
+            else if (d > 1 && !(fp->flags & LINK_FRAME_KEY) && !g_h264Broken)
+            {
+                /* a whole frame before this one never came (every packet of it lost, or
+                   given up while waiting for it - the PC counts its frames one by one): the
+                   ones after it build on it, so as above. (Before, the next one was decoded
+                   on a picture that was not the one it was made from.) */
+                g_stallSince = osGetTime();
+                g_h264Broken = true;
+                g_h264Dropped++;
+                g_superseded++;
+            }
             g_h264Open = false;
-            g_holdOn = false;
+            if (!awaited) g_holdOn = false;
         }
     }
     if (!g_h264Open && fp->frameId != g_h264Frame)
@@ -4024,7 +4057,7 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264SeqKnown = false;
         g_h264FrameRepaired = false;
         /* (a frame that waited aside behind one that waited for a packet comes late too) */
-        g_h264Late = g_h264FromStash;
+        g_h264Late = g_h264FromStash || g_holdOn;
         g_h264Refilled = false;
         g_h264TopSeq = fp->seq;
         g_h264Key = (fp->flags & LINK_FRAME_KEY) != 0;
@@ -4434,7 +4467,6 @@ static u8 g_stash[STASH][VSLOT];
 static u16 g_stashLen[STASH];      /* 0: taken already */
 static int g_stashN = 0;           /* entries, in the order they came */
 static int g_stashFirst = 0;       /* the ones before it are all taken */
-static u32 g_holdFrame = 0;        /* the frame that waits, or waited (it never waits twice) */
 static bool g_holdDone = false;
 static u64 g_holdAskAt = 0;        /* when to ask once more (the request or the answer got lost) */
 static bool g_holdAsked = false;
@@ -4485,18 +4517,51 @@ static void stashTake(int i)
     if (g_stashFirst == g_stashN) stashClear();
 }
 
-/* A packet of a newer frame came while the current one still misses packets. True: it waits
-   aside (the current frame waits for packets asked for again); false: on as before (the
-   frame is given up by h264Packet if still open) */
+/* A packet of a newer frame came while the current one still misses packets - or a frame
+   came after one that never came at all (all of its packets lost: the receiver asked for
+   them when it saw the gap). True: it waits aside (the frame before it waits for packets
+   asked for again); false: on as before (the frame is given up by h264Packet) */
 static bool h264Wait(const LinkFramePacket* fp)
 {
     if (g_h264Reset) { stashClear(); g_holdOn = false; return false; }   /* (h264Packet starts anew) */
-    if (!g_h264Open || !nackOn()) return false;
+    if (!nackOn()) return false;
+    if (g_holdOn)
+    {
+        /* the frame that waits goes in, the newer ones aside */
+        s32 dh = (s32)(fp->frameId - g_holdFrame);
+        return dh > 0 && dh <= 1000;
+    }
+    if (!g_h264Open && g_h264Frame == 0) return false;
     s32 d = (s32)(fp->frameId - g_h264Frame);
     if (d <= 0 || d > 1000) return false;
-    if (!g_holdOn)
+    u32 want = g_h264Frame;
+    bool missing = false;
+    if (!g_h264Open)
     {
-        if (g_holdDone && g_holdFrame == g_h264Frame) return false;   /* it waited already */
+        /* the frame before it is complete: waits only if one in between is missing as a
+           whole (not for a key frame - it needs nothing before it - nor while the picture
+           waits for one anyway) */
+        if (d < 2 || (fp->flags & LINK_FRAME_KEY) || g_h264Broken) return false;
+        want = g_h264Frame + 1;
+        missing = true;
+    }
+    {
+        if (g_holdDone && g_holdFrame == want) return false;   /* it waited already */
+        if (missing)
+        {
+            /* its packets: between the last one of the frame before (as far as known) and
+               the first one of this frame - the last 32 of them at most */
+            const bool par = (fp->baseSeq & LINK_H264_PARITY) != 0;
+            u32 base = par ? fp->seq - (u32)(((fp->baseSeq >> 8) & 0xFFFF) + (fp->baseSeq & 0xF))
+                           : fp->seq - ((fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT);
+            u32 from = g_h264SeqKnown && g_h264Total > 0
+                           ? g_h264SeqBase + (u32)(g_h264Total + g_h264Groups) : base;
+            s32 n = (s32)(base - from);
+            if (n > 32) { from = base - 32; n = 32; }
+            g_holdMissFrom = from;
+            g_holdMissN = n > 0 ? (int)n : 0;
+        }
+        g_holdMissing = missing;
         u64 now = osGetTime();
         u32 hold = holdMs();
         u32 r = (g_rttAvgUs + 999) / 1000;
@@ -4504,7 +4569,7 @@ static bool h264Wait(const LinkFramePacket* fp)
         if (ask < 8) ask = 8;
         g_holdOn = true;
         g_holdDone = true;
-        g_holdFrame = g_h264Frame;
+        g_holdFrame = want;
         g_holdUntil = now + hold;
         g_holdAskAt = now + ask;
         /* (asking again only makes sense if the answer can still come in time) */
@@ -4520,6 +4585,17 @@ static bool h264Wait(const LinkFramePacket* fp)
 static void h264AskAgain(void)
 {
     g_holdAsked = true;
+    if (g_holdMissing)
+    {
+        /* the frame that never came: still nothing of it - all of it again; part of it
+           came: on as below */
+        if (!(g_h264Open && g_h264Frame == g_holdFrame))
+        {
+            if (g_holdMissN > 0)
+                nackPush(g_holdMissFrom, g_holdMissN >= 32 ? 0xFFFFFFFFu : (1u << g_holdMissN) - 1, 0, 0);
+            return;
+        }
+    }
     if (!g_h264SeqKnown) return;
     int hi = -1;   /* the last data packet there */
     for (int i = 0; i < H264_MAX_PARTS; i++)
@@ -4565,7 +4641,7 @@ static void videoThread(void* arg)
                 if (!g_stashLen[i]) continue;
                 LinkFramePacket sp;
                 memcpy(&sp, g_stash[i], sizeof(sp));
-                if ((s32)(sp.frameId - g_h264Frame) > 0) continue;
+                if ((s32)(sp.frameId - g_holdFrame) > 0) continue;
                 int len = g_stashLen[i];
                 stashTake(i);
                 h264Packet(&sp, g_stash[i] + sizeof(sp), (size_t)len - sizeof(sp));
