@@ -3999,6 +3999,19 @@ static void h264Repair(void)
     }
 }
 
+/* The packets between the frame done last (g_h264Frame, closed) and the frame of `fp`: how
+   many (0: none - no frame in between was sent, its number was only skipped), from *from on.
+   (The last frame's parity may be counted in if none of it came: more, never fewer) */
+static s32 h264GapSeqs(const LinkFramePacket* fp, u32* from)
+{
+    const bool par = (fp->baseSeq & LINK_H264_PARITY) != 0;
+    u32 base = par ? fp->seq - (u32)(((fp->baseSeq >> 8) & 0xFFFF) + (fp->baseSeq & 0xF))
+                   : fp->seq - ((fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT);
+    *from = g_h264SeqKnown && g_h264Total > 0 ? g_h264SeqBase + (u32)(g_h264Total + g_h264Groups) : base;
+    s32 n = (s32)(base - *from);
+    return n > 0 ? n : 0;
+}
+
 static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
 {
     if (g_h264Reset)
@@ -4019,6 +4032,7 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         /* (the frame that never came, waited for: it is here now, the wait goes on until
            it is complete) */
         const bool awaited = g_holdOn && g_holdMissing && fp->frameId == g_holdFrame;
+        u32 gapFrom;
         if (d > 0)
         {
             if (g_h264Open)
@@ -4029,7 +4043,7 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
                 g_h264Dropped++;
                 g_superseded++;
             }
-            else if (d > 1 && !(fp->flags & LINK_FRAME_KEY) && !g_h264Broken)
+            else if (d > 1 && !(fp->flags & LINK_FRAME_KEY) && !g_h264Broken && h264GapSeqs(fp, &gapFrom) > 0)
             {
                 /* a whole frame before this one never came (every packet of it lost, or
                    given up while waiting for it - the PC counts its frames one by one): the
@@ -4063,7 +4077,18 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
         g_h264Key = (fp->flags & LINK_FRAME_KEY) != 0;
         g_h264Layout = fp->flags & (LINK_FRAME_TOP | LINK_FRAME_STEREO | LINK_FRAME_NOBOTTOM);
     }
-    if (!g_h264Open) return;   /* this frame is done already */
+    if (!g_h264Open)
+    {
+        /* this frame is done already. A parity packet of it still tells how many it had:
+           where it ended, for a frame after it that never came (h264Wait) */
+        if ((fp->baseSeq & LINK_H264_PARITY) && fp->frameId == g_h264Frame && g_h264Groups == 0 &&
+            (int)((fp->baseSeq >> 8) & 0xFFFF) == g_h264Total)
+        {
+            int groups = (int)((fp->baseSeq >> 4) & 0xF);
+            if (groups >= 1 && groups <= H264_MAX_GROUPS) g_h264Groups = groups;
+        }
+        return;
+    }
     u32 idx = (fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT;
     u32 len = fp->entryCount;
     if (fp->baseSeq & LINK_H264_PARITY)
@@ -4551,12 +4576,12 @@ static bool h264Wait(const LinkFramePacket* fp)
         {
             /* its packets: between the last one of the frame before (as far as known) and
                the first one of this frame - the last 32 of them at most */
-            const bool par = (fp->baseSeq & LINK_H264_PARITY) != 0;
-            u32 base = par ? fp->seq - (u32)(((fp->baseSeq >> 8) & 0xFFFF) + (fp->baseSeq & 0xF))
-                           : fp->seq - ((fp->flags & 0x0FFF) >> LINK_FRAME_INDEX_SHIFT);
-            u32 from = g_h264SeqKnown && g_h264Total > 0
-                           ? g_h264SeqBase + (u32)(g_h264Total + g_h264Groups) : base;
-            s32 n = (s32)(base - from);
+            u32 from;
+            s32 n = h264GapSeqs(fp, &from);
+            /* no packet between them: nothing was sent of a frame in between (its number
+               was skipped on the PC) - nothing to wait for */
+            if (n <= 0) return false;
+            const u32 base = from + (u32)n;
             if (n > 32) { from = base - 32; n = 32; }
             g_holdMissFrom = from;
             g_holdMissN = n > 0 ? (int)n : 0;
