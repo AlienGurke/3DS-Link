@@ -893,6 +893,8 @@ static LightEvent g_picEvent;
 static volatile u32 g_dispGaps[4];
 static volatile u32 g_rotLate = 0, g_rotStutter = 0, g_rotWaitSum = 0, g_rotWaitN = 0;
 static volatile u32 g_rotRebase = 0;   /* the timing started over (time stamps jumped) */
+static volatile u32 g_rotAdvances = 0;   /* the lock moved a refresh earlier (check log) */
+static volatile u32 g_rotQueueFull = 0;  /* a picture shown early: the ring was full (check log) */
 static volatile bool g_rotMode = false;   /* the picture comes as H.264 */
 static bool g_mvdReady = false;
 static u8* g_mvdIn = NULL;                /* linear memory: one NAL unit */
@@ -3479,12 +3481,18 @@ static void rxH264(const LinkFramePacket* fp)
    for each, all of them there already. Asked once more (at most) if packets of it came
    after that and it is still short again: the PC sends only the ones it thinks the 3DS
    should have had by then */
-#define RX_TAIL_QUIET_MS 8
+/* (8 ms still asked ~200 times a minute for nothing, 11.12. 14:50: a frame's packets pause
+   for longer while the PC paces them - now the round trip + 6 ms, 12 at least, 20 at most) */
+static u32 rxTailQuietMs(void)
+{
+    u32 q = g_rttAvgUs / 1000 + 6;
+    return q < 12 ? 12 : q > 20 ? 20 : q;
+}
 static void rxTailCheck(void)
 {
     if (g_rxReset || !g_rx.open || g_rx.endSeen || rxFixable()) return;   /* (the old stream's frame) */
     if (g_rx.tailAsks >= 2 || (g_rx.tailAsks && (s32)(g_rx.last - g_rx.tailLast) <= 0)) return;
-    if (osGetTime() - g_rx.lastAt < RX_TAIL_QUIET_MS) return;
+    if (osGetTime() - g_rx.lastAt < rxTailQuietMs()) return;
     g_rx.tailAsks++;
     g_rx.tailLast = g_rx.last;
     nackPush(g_rx.last + 1, 0, g_rx.frame, LINK_NACK_TAIL);
@@ -3728,13 +3736,23 @@ static bool g_h264FromStash = false; /* the packet handed over waited aside */
 static u32 g_h264TopSeq = 0;         /* the newest seq of this frame */
 static u32 g_h264Size = 0;
 
+/* the picture timing now (check log): the wait rotDue uses and the time between the PC's
+   pictures it sees */
+static volatile s32 g_rotWaitNow = 0;
+static volatile u32 g_rotIvl = 0;
+static const char* paceName(void)
+{
+    return g_smoothPic ? "smooth" : g_fastPic ? "fast" : "even";
+}
+
 /* When to show a picture the PC made at `ts` (its clock, ms) and that is decoded now. The
    delay from the PC to here varies (WiFi, decoding): each picture waits until the delay that
    97 of 100 recent pictures had - then they come out as evenly as they were made.
    `odd`: a key frame or a frame that needed packets rebuilt - always slower (a key frame is
    several times bigger, about one every 2 s). Counted in, one of them in 64 pictures made
    the 97 % mark, and every picture waited for it (15-25 ms). They are left out: such a
-   frame is simply shown when it is there, up to a refresh late. */
+   frame is simply shown when it is there, up to a refresh late. ("smooth" counts them: it
+   is there to wait out whatever comes late.) */
 static u64 rotDue(u32 ts, u64 now, bool odd)
 {
     static bool have = false;
@@ -3744,11 +3762,22 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
     if (!ts) return now;
     u32 d = (u32)now - ts;
     s32 rel = (s32)(d - base);
+    /* the time between the PC's pictures (16.7 ms at 60 a second, 33 at 30), slowly
+       followed: the ring holds only so many pictures, so the longest wait depends on it */
+    {
+        static u32 lastTs = 0, ivl16 = 0;   /* ivl16: ms x 16 */
+        s32 gap = (s32)(ts - lastTs);
+        if (lastTs && gap >= 5 && gap <= 100)
+            ivl16 = ivl16 ? ivl16 - ivl16 / 8 + (u32)gap * 2 : (u32)gap * 16;
+        lastTs = ts;
+        g_rotIvl = (ivl16 + 8) / 16;
+    }
     /* the picture timing switched: start over with it (else the wait only moved 1-2 ms per
        picture to the new one - switching took many seconds to show) */
     static u32 gen = 0;
     bool restart = gen != g_paceGen;
     gen = g_paceGen;
+    if (restart || !have) playCheckLog("video: picture timing %s\n", paceName());
     if (!have || restart || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
     /* 97 of 100 recent pictures were here by then (tiles vary more in size than H.264);
        fast: 75 of 100. At most 50 ms extra (fast 20, smooth 150 - it waits out the WiFi's
@@ -3756,11 +3785,22 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
        stood 3 refreshes, the next 1 - the user felt it: even 30 fps matter more than a few ms.
        Key frames and repaired frames stay out of the count, so the wait stays small.) */
     const int pct = g_smoothPic ? 99 : g_fastPic ? 75 : 97;
-    const s32 cap = g_smoothPic ? 150 : g_fastPic ? 20 : 50;
+    s32 cap = g_smoothPic ? 150 : g_fastPic ? 20 : 50;
+    if (g_smoothPic)
+    {
+        /* Smooth: no longer than the ring can hold. Pictures that wait stay in the ring, and
+           the main loop gives up waiting once ROT_SLOTS - 3 of them are there (see there):
+           at 60 a second 150 ms is 9 pictures. Half a picture's time of room for the
+           decoding. (Unknown time between pictures: taken as 60 a second.) */
+        s32 ivl = g_rotIvl ? (s32)g_rotIvl : 17;
+        s32 room = (ROT_SLOTS - 4) * ivl - ivl / 2;
+        if (cap > room) cap = room;
+    }
     static s32 cur;
     /* (if nearly every frame is "odd" - lossy WiFi, every frame repaired - they are counted
        after all: else the wait would stand still at whatever it was) */
     static int oddRun = 0;
+    if (g_smoothPic) odd = false;
     if (odd && ++oddRun >= 8) odd = false;
     if (!odd) oddRun = 0;
     if (!odd || n == 0)
@@ -3789,7 +3829,10 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
         }
         else if (hi > cur) cur += hi - cur > 2 ? 2 : hi - cur;
         else if (hi < cur) cur -= 1;
+        /* (a lower cap than the wait had - smooth after the pictures came twice as often) */
+        if (cur > lo + cap) cur = lo + cap;
     }
+    g_rotWaitNow = cur > rel ? cur - rel : 0;
     /* A picture far "earlier" than all before it: the emulator's time jumped ahead of the
        clock (fast forward, catching up after a slowdown) - not the WiFi. Waiting for it held
        pictures back by up to a second, and the wait only shrank 1 ms per picture (the log:
@@ -4175,6 +4218,14 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
                          (unsigned long)g_superseded, nackOn() ? "" : "(not by this PC) ",
                          (unsigned long)g_nackSent, (unsigned long)g_nackSeqs, (unsigned long)g_nackSaved,
                          (unsigned long)g_nackGaveUp, (unsigned long)g_rttAvgUs);
+            /* the picture timing (which setting, the wait it uses now, the PC's picture
+               interval; how often the ring was full, the lock moved earlier, the timing
+               started over) - to tell the settings apart in later logs */
+            playCheckLog("video: picture timing %s, wait %ld ms, pictures %lu ms apart; ring full %lu, moved earlier %lu, "
+                         "started over %lu\n", g_smoothPic ? "smooth" : g_fastPic ? "fast" : "even",
+                         (long)g_rotWaitNow, (unsigned long)g_rotIvl, (unsigned long)g_rotQueueFull,
+                         (unsigned long)g_rotAdvances, (unsigned long)g_rotRebase);
+            g_rotQueueFull = g_rotAdvances = 0;
             lastLog = tl;
             g_decN = g_superseded = 0;
             g_nackSent = g_nackSeqs = g_nackSaved = g_nackGaveUp = 0;
@@ -6870,15 +6921,40 @@ int main(int argc, char** argv)
             u32 w = g_rotWritten;
             __sync_synchronize();
             rotLooked = w;
-            /* the time of the refresh at which what is drawn now appears (the next one), not
-               of this line: how long the loop took to get here varies, and would shift
-               pictures near the edge to the next refresh */
-            u64 now = g_vblankTime ? g_vblankTime + 17 : osGetTime();
+            /* the time of the refresh this round began with, not of this line: how long the
+               loop took to get here varies, and would shift pictures near the edge to the next
+               refresh. What is drawn now appears one refresh later (~17 ms) - all the margins
+               below are counted from here, as they always were. (For one build on 11.12. this
+               was the refresh it appears at, the margins unchanged: pictures were shown up to
+               25 ms before they were due instead of 8, caught up 17 ms sooner - the wait for
+               late pictures was used up, and 30 fps stood 3, then 1 refresh 2-3 times as often
+               as on 06.12. (log: 1-refresh stands 5 -> 20 a minute, 3+ 11 -> 30) for ~3 ms
+               less delay. The picture drawn late in the refresh stays: a picture decoded just
+               after the refresh began is still shown at the next one.) */
+            u64 now = g_vblankTime ? g_vblankTime : osGetTime();
+            /* the picture timing's own margins (ms; from `now`, see above):
+               even and smooth - shown at its place in the lock if due by 25 ms after the
+               refresh (8 before it appears), caught up a refresh early only 25 ms behind, the
+               newest of a backlog at once 50 ms behind. Fast: those of the 11.12. build (42,
+               8, 33 - less delay, a stand of 3 and 1 refreshes now and then is its price).
+               queueMax: this many pictures waiting in the ring and the newest is shown at
+               once. It was 3, always - smooth waits up to 150 ms (9 pictures at 60 a
+               second, 5 at 30) and could never keep them: past 2 pictures' time every
+               picture jumped to the newest, ~10 pictures a second (log 11.12. 14:55: "waited
+               122 ms", 7 of 297 pictures in steps of 2 refreshes); even at 60 a second did
+               the same past 33 ms. Now the ring's room (two slots kept free: the one being
+               decoded into and the one on the screen); a backlog from a WiFi pause still
+               goes by the "behind" margin. Fast keeps 3: little delay first */
+            const bool paceFast = g_fastPic, paceSmooth = g_smoothPic;
+            const u64 mEarly = paceFast ? 42 : 25, mBehind = paceFast ? 8 : 25;
+            const u64 mOverdue = paceFast ? 33 : 50, mNoLock = paceFast ? 25 : 8;
+            const u32 queueMax = paceFast ? 3 : ROT_SLOTS - 3;
             if (w - shownNo > 1000) shownNo = w - 1;   /* restarted */
             u32 first = shownNo + 1;
             if (w >= ROT_SLOTS - 1 && first < w - (ROT_SLOTS - 2)) first = w - (ROT_SLOTS - 2);
             int pick = -1;
             u32 pickNo = 0;
+            bool pickForced = false;   /* (shown only because the ring was full) */
             for (u32 no = first; no != w + 1 && (s32)(w - no) >= 0; no++)
             {
                 int slot = (int)(no % ROT_SLOTS);
@@ -6897,16 +6973,17 @@ int main(int argc, char** argv)
                     if (k < 1) k = 1;
                     u64 slotTime = prevShown + ((u64)k * 16711 + 500) / 1000;
                     if (advance && k >= 2) slotTime -= 17;
-                    ok = (now + 4 >= slotTime && due <= now + 25) ||
-                         (now + 4 + 17 >= slotTime && due + 25 < now);   /* far behind: catch up */
+                    ok = (now + 4 >= slotTime && due <= now + mEarly) ||
+                         (now + 4 + 17 >= slotTime && due + mBehind < now);   /* far behind: catch up */
                 }
-                else ok = due <= now + 8;   /* shown at the next refresh: within half a refresh */
+                else ok = due <= now + mNoLock;   /* shown at the next refresh: within half a refresh */
                 /* Clearly overdue (after a WiFi pause several pictures came at once): the
                    newest of them at once, not one per refresh - that looked like a short fast
                    forward after each pause */
-                if (due + 50 < now) ok = true;
-                if (ok || w - shownNo >= 3) { pick = slot; pickNo = no; }
+                if (due + mOverdue < now) ok = true;
+                if (ok || w - shownNo >= queueMax) { pick = slot; pickNo = no; pickForced = !ok; }
             }
+            if (pick >= 0 && pickForced) g_rotQueueFull++;   /* (check log) */
             if (pick >= 0)
             {
                 u32 pickSrc = g_rotSrc[pick];
@@ -6930,16 +7007,24 @@ int main(int argc, char** argv)
                 {
                     if (src && prevSrc)
                     {
-                        /* All of the last 60 pictures (2 s at 30 fps) shown more than 20 ms
-                           after they were due: the next one a refresh earlier (one shorter
-                           gap). (Three in a row was tried 11.12.: it moved every few pictures,
-                           each move a 1-refresh gap next to a 3-refresh one - uneven 30 fps the
-                           user felt. 120 pictures before that came back too seldom.) */
+                        /* All of the last 120 pictures (4 s at 30 fps) shown more than 14 ms
+                           after the refresh they were due at (31 ms after their due time on
+                           the screen): the next one a refresh earlier (one shorter gap) - each
+                           move is a 1-refresh gap of its own, so only when the extra wait
+                           clearly persists. (As up to 10.12. The 11.12. builds moved after 3
+                           pictures, then after 60 more than 3 ms late in these terms: a move
+                           every few seconds, each next to a 3-refresh stand - uneven 30 fps the
+                           user felt.) Smooth: after 240 pictures more than 33 ms late (it is
+                           there for an even picture, not for a few ms less delay); fast: 60
+                           pictures more than 3 ms late (the 11.12. rule). */
+                        const int advN = paceSmooth ? 240 : paceFast ? 60 : 120;
+                        const s32 advMs = paceSmooth ? 33 : paceFast ? 3 : 14;
                         s32 held = (s32)(now - g_rotDue[pick]);
                         if (held < heldMin) heldMin = held;
-                        if (++heldN >= 60)
+                        if (++heldN >= advN)
                         {
-                            advance = heldMin > 20;
+                            advance = heldMin > advMs;
+                            if (advance) g_rotAdvances++;
                             heldMin = 0x7FFFFFFF;
                             heldN = 0;
                         }
