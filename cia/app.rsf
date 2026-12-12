@@ -261,7 +261,7 @@ SystemControlInfo:
     cfg: 0x0004013000001702
     codec: 0x0004013000001802
     csnd: 0x0004013000002702
-    dlp: 0x0004013000002802
+    #dlp: 0x0004013000002802   # (not used - listed, pm launched it with each start of the app and ended it at quitting)
     dsp: 0x0004013000001a02
     friends: 0x0004013000003202
     gpio: 0x0004013000001b02
@@ -281,7 +281,7 @@ SystemControlInfo:
     ps: 0x0004013000003102
     ptm: 0x0004013000002202
     #qtm: 0x0004013020004202
-    ro: 0x0004013000003702
+    #ro: 0x0004013000003702    # (not used - same)
     socket: 0x0004013000002e02
     spi: 0x0004013000002302
     ssl: 0x0004013000002f02

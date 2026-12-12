@@ -5809,14 +5809,14 @@ static void handlesSurvey(const char* when)
                 memcpy(g_hName[g_hCount], name, 9);
                 g_hCount++;
             }
-            if (len < (int)sizeof(line) - 24) len += snprintf(line + len, sizeof(line) - len, " %s %ld", name, (long)c);
+            if (len < (int)sizeof(line) - 32) len += snprintf(line + len, sizeof(line) - len, " %s:%lu %ld", name, (unsigned long)pids[i], (long)c);
             continue;
         }
         int k = -1;
         for (int j = 0; j < g_hCount; j++) if (g_hPid[j] == pids[i]) { k = j; break; }
         if (k < 0)
         {
-            if (len < (int)sizeof(line) - 30) len += snprintf(line + len, sizeof(line) - len, " %s %ld (new)", name, (long)c);
+            if (len < (int)sizeof(line) - 36) len += snprintf(line + len, sizeof(line) - len, " %s:%lu %ld (new)", name, (unsigned long)pids[i], (long)c);
         }
         else
         {
@@ -5827,7 +5827,10 @@ static void handlesSurvey(const char* when)
     }
     if (first) snprintf(line + len, sizeof(line) - len, " - %ld in all\n", (long)total);
     else snprintf(line + len, sizeof(line) - len, " - %ld in all (%+ld since the start)\n", (long)total, (long)(total - totalBase));
-    playCheckLog("%s", line);
+    /* (in pieces: one check log line holds at most ~300 characters) */
+    int total_len = (int)strlen(line);
+    for (int at = 0; at < total_len; at += 280)
+        playCheckLog("%.*s%s", 280, line + at, at + 280 < total_len ? "\n  " : "");
 }
 
 static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 wake, bool greeted)
