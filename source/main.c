@@ -4988,9 +4988,24 @@ static void inputThread(void* arg)
         u64 start = osGetTime();
         /* this round's socket calls hold a pass (see socEnter); given back before the sleep */
         if (!socEnter()) { svcSleepThread(10000000); continue; }
-        if (gen != g_sockGen)
+        /* Connected, but no datagram from any PC for 3 s (they say hello once a second): the
+           socket is dead - made anew. After waking up without a socket restart (an emulator
+           got back in on the old connection first) the buttons once never reached either PC
+           again until the app was restarted (12.12.). */
+        static u64 lastUdpIn = 0;
+        static u32 udpRenewed = 0;
+        bool udpDead = false;
+        {
+            u64 tn = osGetTime();
+            bool anyConn = g_connected[0] || g_connected[1];
+            if (!anyConn || g_bulkActive || !lastUdpIn) lastUdpIn = tn;
+            else if (tn - lastUdpIn > 3000) { udpDead = true; lastUdpIn = tn; }
+        }
+        if (gen != g_sockGen || udpDead)
         {
             /* woke up: new socket, melonDS says hello again */
+            if (udpDead) playCheckLog("input: no datagram from the PC for 3 s while connected - socket made anew (%lu)\n",
+                                      (unsigned long)++udpRenewed);
             gen = g_sockGen;
             if (g_udpFd >= 0) close(g_udpFd);
             g_udpFd = openUdpSocket(LINK_UDP_PORT, 0);
@@ -5087,6 +5102,7 @@ static void inputThread(void* arg)
             ssize_t n = recvfrom(g_udpFd, msg, sizeof(msg), 0, (struct sockaddr*)&from, &flen);
             if (n <= 0) break;
             g_netHeard++;
+            lastUdpIn = osGetTime();
             wakeStamp(&g_wakeUdpAt);
             if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
             {
