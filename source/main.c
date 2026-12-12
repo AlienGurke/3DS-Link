@@ -8045,6 +8045,8 @@ int main(int argc, char** argv)
                             if (g_videoFd >= 0) close(g_videoFd);
                             g_videoFd = -1;
                             Result xr = 0;
+                            /* (any socket of the app the service still has goes too) */
+                            if (g_socUp) SOCU_CloseSockets();
                             /* The first try after a wake leaves the socket service running: only
                                the sockets are made anew on it. Every crash at quitting (in the
                                service manager, the same place each time: dumps 4, 6, 10, 11, 18,
@@ -9076,11 +9078,20 @@ int main(int argc, char** argv)
         g_udpFd = -1;
         if (g_videoFd >= 0) close(g_videoFd);
         g_videoFd = -1;
+        /* and every socket of this app the service still has (12.12.: the socket service
+           kept 4 more handles after each run of the app - one per socket left open; they
+           stayed until the 3DS was switched off) */
+        if (g_socUp) SOCU_CloseSockets();
         if (g_socUp) { g_socUp = false; socExit(); }
         exitStep("sockets closed");
     }
     else
+    {
+        /* the service stays (a thread is inside it), but its sockets go: they would stay in
+           the service until the 3DS is switched off; a thread inside a call gets an error */
+        if (g_socUp) SOCU_CloseSockets();
         exitStep("sockets left to the system (a thread is still in the socket service)");
+    }
     if (g_mvdReady) mvdstdExit();   /* (the video thread has ended) */
     if (inpEnded) irrstExit();      /* (the input thread has ended) */
     setTopBacklight(true);   /* (before the screen light service goes with the others) */
