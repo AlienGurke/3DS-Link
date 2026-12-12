@@ -7187,6 +7187,7 @@ int main(int argc, char** argv)
     int menuCursor = 0, menuTop = 0, linkCursor = 0, clockCursor = 0, timeCursor = 0;
     u64 lastStateRead = 0, lastBatteryRead = 0, lastWakeTry = 0, lastWakeCheck = 0, wifiSince = 0;
     u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
+    bool noIpWait = false; u64 ipSeenAt = 0, lastIpCheck = 0;   /* a restart that came before the IP address */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
     /* this wake's timing (main thread's part; the rest in g_wake*At): WiFi back, the first
@@ -7701,7 +7702,7 @@ int main(int argc, char** argv)
                back stayed at the limit, and the next wakes got no restart at all) */
             if (wakeSeen != g_wakeCount)
             {
-                wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0;
+                wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; noIpWait = false;
                 wakeWifiAt = wakeRestartAt = wakeRestartMs = 0;
                 wakeReported = false;
             }
@@ -7749,6 +7750,26 @@ int main(int argc, char** argv)
                        without a greeting once more. */
                     bool heard = wakeTries > 0 && g_netHeard != heardAtTry;
                     u32 again = heard ? 20000 : 4000;
+                    /* After a restart without an IP address: look every 250 ms whether it came.
+                       Mostly the listening socket then works on the same service within 0.2 s;
+                       when it still does not 0.5 s after the address came, that service stays
+                       broken - restart now, not 8 s on (~10 s until connected, 12.12.). */
+                    if (noIpWait && g_socUp && now - lastIpCheck >= 250)
+                    {
+                        lastIpCheck = now;
+                        if (!ipSeenAt)
+                        {
+                            u32 hip = (u32)gethostid();
+                            if (hip != 0 && hip != 0xFFFFFFFFu) { ip.s_addr = hip; ipSeenAt = now; }
+                        }
+                        if (ipSeenAt && g_listenFd >= 0) noIpWait = false;   /* fine */
+                        else if (ipSeenAt && now - ipSeenAt >= 500)
+                        {
+                            noIpWait = false;
+                            playCheckLog("wake: IP address there, listening still failing - restart again\n");
+                            lastWakeTry = now - again;   /* (now) */
+                        }
+                    }
                     if (now - wifiSince >= 300 && (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again) &&
                         (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
@@ -7824,6 +7845,7 @@ int main(int argc, char** argv)
                                        tried every 50 ms meanwhile, a restart only 8 s on. */
                                     playCheckLog("wake: no IP address yet right after the restart\n");
                                     lastWakeTry = osGetTime() + 4000;   /* (+ the 4 s below: 8 s) */
+                                    noIpWait = true; ipSeenAt = 0; lastIpCheck = 0;
                                 }
                                 g_sockGen++;   /* the threads make their sockets anew */
                                 heardAtTry = g_netHeard;
