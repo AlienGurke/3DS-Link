@@ -5766,6 +5766,8 @@ static Result svcControlProcessLuma(Handle process, u32 op, u32 a, u32 b)
     return (Result)r0;
 }
 
+static volatile u32 g_kmemWant = 0;   /* 1: a kernel memory snapshot is wanted (see kmemSnapshot) */
+static char g_kmemTag[16] = "start";
 #define HANDLE_PROCS 64
 static u32 g_hPid[HANDLE_PROCS];
 static s32 g_hBase[HANDLE_PROCS];
@@ -5839,6 +5841,7 @@ static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 
         char w[24];
         snprintf(w, sizeof(w), "wake %lu", (unsigned long)wake);
         handlesSurvey(w);
+        if (wake % 10 == 0) { snprintf(g_kmemTag, sizeof(g_kmemTag), "wake %lu", (unsigned long)wake); g_kmemWant = 1; }
     }
     {
         char o[200];
@@ -7260,6 +7263,89 @@ static bool readLidClosed(void)
 /* battery, WiFi and the lid in a thread of their own: the power service (ptm) also keeps the
    Activity Log, and while the archive or a play note had it busy, asking for the battery in
    the main loop froze the app for seconds (the top screen stood still at the start) */
+/* ------------------------------------------------------------------ */
+/* Kernel memory snapshots (diagnosis of the crash at quitting, 13.12.)
+   Every crash (dumps 4-24) is the kernel stopping itself because an allocation failed while the
+   service manager made a port: one of the kernel's fixed object pools ran out over a session of
+   ~30-45 minutes. The handle counts of all processes stay flat, so the counts cannot say which
+   pool. Here the kernel's own memory (its objects live in it) is copied to the SD card: at each
+   start of the app and every 10th wake. Compared offline, the snapshots show which kind of
+   kernel object piles up. Only read - nothing in the kernel is changed. Reading goes through
+   Luma3DS's svcCustomBackdoor; each page is first translated by the MMU and only read if it is
+   ordinary memory (FCRAM or AXI WRAM) - never a hardware register, never an unmapped page. */
+#define KMEM_BASE 0xFFF00000u
+#define KMEM_PAGES 256u           /* 0xFFF00000..0xFFFFFFFF, 1 MB */
+typedef struct { u32* out; u32* pa; } KmemArgs;
+
+static Result svcCustomBackdoorLuma(void* func, void* arg)
+{
+    register u32 r0 __asm__("r0") = (u32)func;
+    register u32 r1 __asm__("r1") = (u32)arg;
+    __asm__ volatile("svc 0x80" : "+r"(r0), "+r"(r1) : : "r2", "r3", "r12", "lr", "memory");
+    return (Result)r0;
+}
+
+/* runs in kernel mode (called by Luma's backdoor): plain code, no library calls */
+static void __attribute__((noinline)) kmemCopyKernel(KmemArgs* a)
+{
+    for (u32 p = 0; p < KMEM_PAGES; p++)
+    {
+        u32 va = KMEM_BASE + p * 0x1000u;
+        u32 par;
+        __asm__ volatile("mcr p15, 0, %0, c7, c8, 0" : : "r"(va));          /* VA -> PA, privileged read */
+        __asm__ volatile("mcr p15, 0, %0, c7, c5, 4" : : "r"(0));           /* flush prefetch (ISB) */
+        __asm__ volatile("mrc p15, 0, %0, c7, c4, 0" : "=r"(par));
+        u32* dst = a->out + p * 1024u;
+        if (par & 1) { a->pa[p] = 0xFFFFFFFFu; continue; }                  /* not mapped */
+        u32 pa = par & 0xFFFFF000u;
+        a->pa[p] = pa;
+        bool ram = (pa >= 0x1FF80000u && pa < 0x20000000u) || (pa >= 0x20000000u && pa < 0x30000000u);
+        if (!ram) { a->pa[p] = pa | 1u; continue; }                          /* device: not read */
+        const volatile u32* src = (const volatile u32*)va;
+        for (u32 i = 0; i < 1024u; i++) dst[i] = src[i];
+    }
+}
+
+
+static void kmemSnapshot(void)
+{
+    static u32* buf = NULL;
+    static u32 pa[KMEM_PAGES];
+    if (!buf) buf = (u32*)malloc(KMEM_PAGES * 0x1000u);
+    if (!buf) { playCheckLog("kmem: no memory for the snapshot\n"); return; }
+    memset(buf, 0, KMEM_PAGES * 0x1000u);   /* (every page touched in user mode first) */
+    memset(pa, 0, sizeof(pa));
+    KmemArgs args = { buf, pa };
+    u64 t0 = osGetTime();
+    Result r = svcCustomBackdoorLuma((void*)kmemCopyKernel, &args);
+    u32 readPages = 0;
+    for (u32 p = 0; p < KMEM_PAGES; p++) if (pa[p] != 0xFFFFFFFFu && !(pa[p] & 1)) readPages++;
+    /* number: one more than the last one (kept: the last 40) */
+    mkdir("sdmc:/3ds/3DS-Link/kmem", 0777);
+    u32 seq = 0;
+    FILE* f = fopen("sdmc:/3ds/3DS-Link/kmem/seq.txt", "r");
+    if (f) { if (fscanf(f, "%lu", (unsigned long*)&seq) != 1) seq = 0; fclose(f); }
+    seq++;
+    f = fopen("sdmc:/3ds/3DS-Link/kmem/seq.txt", "w");
+    if (f) { fprintf(f, "%lu\n", (unsigned long)seq); fclose(f); }
+    char path[96];
+    if (seq > 40) { snprintf(path, sizeof(path), "sdmc:/3ds/3DS-Link/kmem/kmem-%04lu.bin", (unsigned long)(seq - 40)); remove(path); }
+    snprintf(path, sizeof(path), "sdmc:/3ds/3DS-Link/kmem/kmem-%04lu.bin", (unsigned long)seq);
+    f = fopen(path, "wb");
+    if (!f) { playCheckLog("kmem: %s not written\n", path); return; }
+    u32 hdr[8] = { 0x4D454D4Bu /* "KMEM" */, 1, KMEM_BASE, KMEM_PAGES,
+                   (u32)(svcGetSystemTick() / SYSCLOCK_ARM11), (u32)osGetTime(), (u32)(osGetTime() >> 32), 0 };
+    char tag[16] = { 0 };
+    snprintf(tag, sizeof(tag), "%s", g_kmemTag);
+    fwrite(hdr, 1, sizeof(hdr), f);
+    fwrite(tag, 1, sizeof(tag), f);
+    fwrite(pa, 1, sizeof(pa), f);
+    fwrite(buf, 1, KMEM_PAGES * 0x1000u, f);
+    fclose(f);
+    playCheckLog("kmem: snapshot %lu (%s) - result %08lX, %lu pages read, %lu ms\n", (unsigned long)seq, tag,
+                 (unsigned long)r, (unsigned long)readPages, (unsigned long)(osGetTime() - t0));
+}
+
 static void stateThread(void* arg)
 {
     (void)arg;
@@ -7268,6 +7354,7 @@ static void stateThread(void* arg)
     {
         u64 now = osGetTime();
         if (g_suspended) { svcSleepThread(200000000LL); continue; }   /* (HOME Menu, asleep) */
+        if (g_kmemWant) { g_kmemWant = 0; kmemSnapshot(); }
         bool bat = lastBattery == 0 || now - lastBattery >= 30000;
         if (bat) lastBattery = now;
         {
@@ -7492,6 +7579,8 @@ int main(int argc, char** argv)
                 playCheckLog("start: 3DS on for %lu min (without sleep); %s\n",
                              (unsigned long)(svcGetSystemTick() / SYSCLOCK_ARM11 / 60), o);
                 handlesSurvey("at the start");
+                snprintf(g_kmemTag, sizeof(g_kmemTag), "start");
+                g_kmemWant = 1;
             }
         }
         InputState in;
