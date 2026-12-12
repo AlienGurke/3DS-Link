@@ -7614,6 +7614,30 @@ int main(int argc, char** argv)
                             if (g_lib[i].tid && strcmp(g_lib[i].name, g_currentGame) == 0) { tid = g_lib[i].tid; break; }
                     if (tid && (g_playLogFailed & playKind(tid))) tid = 0;
                 }
+                /* The connection gone (the lid closed, the WiFi away): the game is not over -
+                   it stays noted as running for up to 5 minutes, and nothing is noted if the
+                   same game comes back. Each lid closing in a game made 4 Activity Log notes
+                   before ("50 new entries" after one run, 12.12.), each one the system writing
+                   its log for a second or more - not wanted in the Activity Log, and a likely
+                   part of what made the 3DS crash when the app ended. */
+                static u64 heldTid = 0, lostAt = 0, backAt = 0;
+                bool conn = g_connected[CI(g_client)];
+                if (tid) { heldTid = tid; lostAt = backAt = 0; }
+                else if (heldTid && !conn && g_playLog)
+                {
+                    if (!lostAt) lostAt = tnow;
+                    backAt = 0;
+                    if (tnow - lostAt < 300000) tid = heldTid;
+                    else heldTid = 0;
+                }
+                else if (heldTid && conn && lostAt && g_playLog)
+                {
+                    /* back: the emulator says again what runs within a few seconds */
+                    if (!backAt) backAt = tnow;
+                    if (tnow - backAt < 10000) tid = heldTid;
+                    else heldTid = lostAt = backAt = 0;
+                }
+                else heldTid = 0;
                 GUNLOCK();
                 playLogWant(tid);
             }
