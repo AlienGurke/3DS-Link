@@ -7239,12 +7239,20 @@ static void stateThread(void* arg)
 
 /* each step of quitting, written out at once: if the 3DS crashes on the way, the last line
    says where (sdmc:/3ds/3DS-Link/exit-log.txt, anew each time) */
+static char g_exitBuf[1024];
+static size_t g_exitLen = 0;
+static bool g_exitUnclean = false;
 static void exitStep(const char* what)
 {
-    /* (no longer written to the SD card: while quitting, the system writes its Activity Log
-       and every file access waited ~5.5 s - the HOME Menu waited as long, its bottom screen
-       black. Only into the check log, which the next start does not keep either.) */
-    (void)what;
+    /* Collected, and written to the check log only if quitting did not go cleanly (a thread
+       still inside a service, the sockets or services left to the system): a clean quit
+       writes nothing - while quitting the system writes its Activity Log and a file access
+       could wait ~5.5 s (the HOME Menu waited as long). 12.12.: the socket service still
+       kept 1 handle more after each run of the app, the ac service too - this says whether
+       the app left them to the system. */
+    if (strstr(what, "still") || strstr(what, "left to")) g_exitUnclean = true;
+    int n = snprintf(g_exitBuf + g_exitLen, sizeof(g_exitBuf) - g_exitLen, "quit: %s\n", what);
+    if (n > 0 && g_exitLen + (size_t)n < sizeof(g_exitBuf)) g_exitLen += (size_t)n;
 }
 
 int main(int argc, char** argv)
@@ -9107,5 +9115,10 @@ int main(int argc, char** argv)
     aptUnhook(&hookCookie);
     gfxExit();
     exitStep("done - back to the system");
+    if (g_exitUnclean)
+    {
+        FILE* f = fopen("sdmc:/3ds/3DS-Link/activity-check.txt", "a");
+        if (f) { fwrite(g_exitBuf, 1, g_exitLen, f); fclose(f); }
+    }
     return 0;
 }
