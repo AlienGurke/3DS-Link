@@ -663,6 +663,7 @@ static volatile int g_localAsk = LA_NONE;
 static int g_switchIdx = 0;                      /* LA_SWITCH: the game to start */
 static int g_switchTab = 0;                      /* ... in this tab */
 static volatile bool g_launchPending = false;    /* picked a game, melonDS has not answered yet */
+static volatile u64 g_launchAt = 0;              /* when (osGetTime) */
 static volatile bool g_sessionNew = false;       /* melonDS runs a game we did not know about */
 static volatile bool g_sessionSame = false;      /* melonDS confirmed the game we play */
 static volatile bool g_sessionEnded = false;     /* melonDS runs no game any more */
@@ -1278,6 +1279,7 @@ static void requestLaunch(int idx)
 
     g_gameStarted = true;
     g_launchPending = true;
+    g_launchAt = osGetTime();
     g_menuOpen = false;
     videoNewEpoch();   /* no picture of the game before (the text until the new one's first) */
 }
@@ -1416,6 +1418,7 @@ static void requestLaunchLib(int idx)
     GUNLOCK();
     g_gameStarted = true;
     g_launchPending = true;
+    g_launchAt = osGetTime();
     g_menuOpen = false;
     videoNewEpoch();   /* no picture of the game before (the text until the new one's first) */
 }
@@ -2217,6 +2220,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             switchActive(CLIENT_OF(*ci));
         }
         GLOCK();
+        const bool wasPending = g_launchPending;
         if (flags & LINK_SESSION_LAUNCH_DONE) g_launchPending = false;
         if (name[0])
         {
@@ -2239,6 +2243,9 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             videoNewEpoch();       /* (neither when the next game starts) */
         }
         GUNLOCK();
+        /* the game picked here runs (or did not start): what comes from now on is its
+           picture - until here it was the game before, still running in the emulator */
+        if (wasPending && !g_launchPending) videoNewEpoch();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
@@ -7323,6 +7330,10 @@ int main(int argc, char** argv)
         /* nothing of this video session on the screen yet: the 3DS Link screen (not the slot
            of the session before) */
         if (!g_picValid) haveVideo = false;
+        /* a game picked here and the emulator has not said it runs yet: what comes is the
+           picture of the game before (it still runs there until the new one starts) - the
+           text "Starting game - waiting ..." (at most 30 s, should the answer never come) */
+        if (g_launchPending && osGetTime() - g_launchAt < 30000) haveVideo = false;
 
         /* redraw when something changed; both buffers need it (double buffering) */
         static bool lastSizeShow = false;
