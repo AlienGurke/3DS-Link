@@ -3392,7 +3392,10 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         {
             lastTry = now;
             g_socWhat[who] = "listening socket";
-            g_listenFd = openListenSocket();
+            /* only once the 3DS has its address (up to ~8.5 s after waking): before, every
+               try made and closed a socket in vain - over 100 per wake */
+            u32 hip = (u32)gethostid();
+            if (hip != 0 && hip != 0xFFFFFFFFu) g_listenFd = openListenSocket();
             if (g_listenFd >= 0)
             {
                 wakeStamp(&g_wakeListenAt);
@@ -5684,8 +5687,35 @@ static void setTopBacklight(bool on)
 
 /* the check log's line for one wake up: ms from the wake (the hook) to each step - "-" for a
    step that did not come. greeted: written at the greeting, else 30 s after the wake */
+/* What this app holds of the kernel's objects (its resource limit): if one count climbs with
+   each lid closing, that is a leak of the app's own. Flat counts while the 3DS still runs out of
+   kernel entries point at a system service instead. */
+static void objectsLine(char* buf, size_t size)
+{
+    Handle rl = 0;
+    static const ResourceLimitType kinds[] = { RESLIMIT_THREAD, RESLIMIT_EVENT, RESLIMIT_MUTEX,
+        RESLIMIT_SEMAPHORE, RESLIMIT_TIMER, RESLIMIT_SHAREDMEMORY, RESLIMIT_ADDRESSARBITER };
+    s64 v[7] = { 0 };
+    if (R_FAILED(svcGetResourceLimit(&rl, CUR_PROCESS_HANDLE)) ||
+        R_FAILED(svcGetResourceLimitCurrentValues(v, rl, (ResourceLimitType*)kinds, 7)))
+    {
+        snprintf(buf, size, "objects: (not readable)");
+        if (rl) svcCloseHandle(rl);
+        return;
+    }
+    svcCloseHandle(rl);
+    snprintf(buf, size, "objects: threads %lld, events %lld, mutexes %lld, semaphores %lld, timers %lld, "
+             "shared memory %lld, arbiters %lld", (long long)v[0], (long long)v[1], (long long)v[2],
+             (long long)v[3], (long long)v[4], (long long)v[5], (long long)v[6]);
+}
+
 static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 wake, bool greeted)
 {
+    {
+        char o[200];
+        objectsLine(o, sizeof(o));
+        playCheckLog("wake %lu %s\n", (unsigned long)wake, o);
+    }
     const u64 w = g_wakeAt;
     if (!w) return;
     char part[6][16];
@@ -7225,6 +7255,7 @@ int main(int argc, char** argv)
     u64 lastStateRead = 0, lastBatteryRead = 0, lastWakeTry = 0, lastWakeCheck = 0, wifiSince = 0;
     u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
     bool noIpWait = false; u64 ipSeenAt = 0, lastIpCheck = 0;   /* a restart that came before the IP address */
+    bool serviceBroken = false;   /* listening fails with the address there: restart */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
     /* this wake's timing (main thread's part; the rest in g_wake*At): WiFi back, the first
@@ -7294,7 +7325,16 @@ int main(int argc, char** argv)
         }
         {
             static bool firstRound = true;
-            if (firstRound) { firstRound = false; playCheckLog("start: main loop %lu ms after the app started\n", (unsigned long)(osGetTime() - g_appStart)); }
+            if (firstRound)
+            {
+                firstRound = false;
+                playCheckLog("start: main loop %lu ms after the app started\n", (unsigned long)(osGetTime() - g_appStart));
+                /* (the system's leaks add up until the 3DS is switched off: how long it runs) */
+                char o[200];
+                objectsLine(o, sizeof(o));
+                playCheckLog("start: 3DS on for %lu min (without sleep); %s\n",
+                             (unsigned long)(svcGetSystemTick() / SYSCLOCK_ARM11 / 60), o);
+            }
         }
         InputState in;
         GLOCK();
@@ -7767,6 +7807,7 @@ int main(int argc, char** argv)
             if (wakeSeen != g_wakeCount)
             {
                 wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; noIpWait = false;
+                serviceBroken = false;
                 wakeWifiAt = wakeRestartAt = wakeRestartMs = 0;
                 wakeReported = false;
             }
@@ -7834,13 +7875,28 @@ int main(int argc, char** argv)
                         else if (ipSeenAt && now - ipSeenAt >= 500)
                         {
                             noIpWait = false;
-                            playCheckLog("wake: IP address there, listening still failing - restart again\n");
+                            playCheckLog("wake: IP address there, listening still failing - restart\n");
                             lastWakeTry = now - again;   /* (now) */
+                            serviceBroken = true;
                         }
                     }
-                    if (now - wifiSince >= 300 && (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again) &&
+                    /* A restart only when the service shows it does not work: listening fails
+                       with the address there, or a PC's datagrams come but no connection for 20 s,
+                       or the service is down. Not because no PC greeted within 4 s - the PCs only
+                       take a while (or are asleep themselves), and each restart leaves the system
+                       a little poorer: the crash at quitting (dump 21, the kernel short of its
+                       internal list entries) came after 57 lid closings since the 3DS was started,
+                       2 of them with restarts "because nothing came" - before with ~20 restarts
+                       after ~16. */
+                    bool tcpDead = g_wakeAt && g_wakeUdpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt &&
+                                   now - g_wakeUdpAt >= 20000;
+                    bool wanted = wakeTries == 0 || !g_socUp || serviceBroken || (tcpDead && wakeTries < 2);
+                    if (tcpDead && wanted && wakeTries > 0)
+                        playCheckLog("wake: datagrams from a PC for 20 s but no connection - restart\n");
+                    if (wanted && now - wifiSince >= 300 && (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again) &&
                         (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
+                        serviceBroken = false;
                         lastWakeTry = now;
                         wakeTries++;
                         u64 restartFrom = osGetTime();
@@ -7924,8 +7980,11 @@ int main(int argc, char** argv)
                                        tried every 50 ms meanwhile, a restart only 8 s on. */
                                     playCheckLog("wake: no IP address yet right after the %s\n", soft ? "new sockets" : "restart");
                                     lastWakeTry = osGetTime() + 11000;   /* (+ the 4 s below: 15 s) */
-                                    noIpWait = true; ipSeenAt = 0; lastIpCheck = 0;
                                 }
+                                /* (with or without an address: watched every 250 ms - listening
+                                   still failing 0.5 s after the address is there is the one sign
+                                   that this service does not work) */
+                                noIpWait = true; ipSeenAt = 0; lastIpCheck = 0;
                                 g_sockGen++;   /* the threads make their sockets anew */
                                 heardAtTry = g_netHeard;
                                 if (!wakeRestartAt)
@@ -8825,6 +8884,11 @@ int main(int argc, char** argv)
     }
 
     exitStep("quit: main loop left");
+    {
+        char o[200];
+        objectsLine(o, sizeof(o));
+        exitStep(o);
+    }
     aptSetHomeAllowed(true);   /* the system as usual again */
     exitStep(g_cfgDirty ? "settings still to write" : "settings written");
     playLogStopThread();
