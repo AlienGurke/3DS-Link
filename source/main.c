@@ -7410,7 +7410,6 @@ int main(int argc, char** argv)
     u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
     bool noIpWait = false; u64 ipSeenAt = 0, lastIpCheck = 0;   /* a restart that came before the IP address */
     bool serviceBroken = false;   /* listening fails with the address there: restart */
-    int relistens = 0; u64 lastRelisten = 0;   /* listening socket made anew after this wake */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
     /* this wake's timing (main thread's part; the rest in g_wake*At): WiFi back, the first
@@ -7973,7 +7972,7 @@ int main(int argc, char** argv)
             {
                 wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; noIpWait = false;
                 serviceBroken = false;
-                relistens = 0; lastRelisten = 0; g_relisten = false;
+                g_relisten = false;
                 wakeWifiAt = wakeRestartAt = wakeRestartMs = 0;
                 wakeReported = false;
             }
@@ -8054,33 +8053,23 @@ int main(int argc, char** argv)
                        internal list entries) came after 57 lid closings since the 3DS was started,
                        2 of them with restarts "because nothing came" - before with ~20 restarts
                        after ~16. */
-                    /* A PC knocks (its datagrams come) and the 3DS listens, but no connection for
-                       2.5 s: the listening socket anew - its queue of half-made knocks empty
-                       again (up to 6 times a wake, 2.5 s apart). Seen 12.12.: datagrams from
-                       +3.4 s, the connection only at +14..24 s - or right after the restart at
-                       20 s, which also made the listening socket anew. */
-                    if (wakeTries > 0 && g_socUp && g_listenFd >= 0 && !g_relisten && relistens < 6 &&
-                        g_wakeAt && g_wakeUdpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt)
-                    {
-                        u64 from = g_wakeUdpAt;
-                        if (g_wakeListenAt > from) from = g_wakeListenAt;
-                        if (lastRelisten > from) from = lastRelisten;
-                        if (now - from >= 2500)
-                        {
-                            relistens++;
-                            lastRelisten = now;
-                            playCheckLog("wake: datagrams from a PC but no connection for 2.5 s - listening socket anew (%d)\n", relistens);
-                            g_relisten = true;
-                        }
-                    }
+                    /* A PC knocks (its datagrams come), but no connection for 3 s: the socket
+                       service is restarted. Seen 12.12.: when the WiFi came back slowly (~2.8 s
+                       instead of ~0.7 s), the PCs' datagrams arrived but no connection was made -
+                       making the listening socket anew did not help (6 times in 15 s), only the
+                       restart at 20 s did, at once (or the service by itself after 10-20 s). The
+                       restart closes all the app's sockets first (SOCU_CloseSockets) and left
+                       the system's handle counts unchanged in the same log - the leak behind the
+                       crashes at quitting came from sockets left open, not from the restart. */
                     bool tcpDead = g_wakeAt && g_wakeUdpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt &&
-                                   now - g_wakeUdpAt >= 20000;
+                                   now - g_wakeUdpAt >= 3000 && g_wakeListenAt >= g_wakeAt &&
+                                   now - g_wakeListenAt >= 3000;
                     bool wanted = wakeTries == 0 || !g_socUp || serviceBroken || (tcpDead && wakeTries < 2);
-                    if (tcpDead && wanted && wakeTries > 0)
-                        playCheckLog("wake: datagrams from a PC for 20 s but no connection - restart\n");
                     if (wanted && now - wifiSince >= 300 && (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again) &&
                         (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
+                        if (tcpDead && wakeTries > 0)
+                            playCheckLog("wake: datagrams from a PC for 3 s but no connection - restart\n");
                         serviceBroken = false;
                         lastWakeTry = now;
                         wakeTries++;
