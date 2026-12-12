@@ -7834,7 +7834,17 @@ int main(int argc, char** argv)
                             if (g_videoFd >= 0) close(g_videoFd);
                             g_videoFd = -1;
                             Result xr = 0;
-                            if (g_socUp)
+                            /* The first try after a wake leaves the socket service running: only
+                               the sockets are made anew on it. Every crash at quitting (in the
+                               service manager, the same place each time: dumps 4, 6, 10, 11, 18,
+                               19, 20) came after runs with lid closings, and they came sooner the
+                               more restarts there were (~65, ~27, ~20 in the runs before) -
+                               without closing the lid none. Each restart is a new session through
+                               the service manager and a new shared memory block for the service.
+                               Only if that service then does not work (listening fails with the
+                               IP address there, or no PC gets through) is it restarted. */
+                            bool soft = wakeTries == 1 && g_socUp;
+                            if (g_socUp && !soft)
                             {
                                 g_socUp = false;
                                 xr = socExit();
@@ -7856,7 +7866,8 @@ int main(int argc, char** argv)
                                 ir = socInit(socBuf, SOC_BUFFERSIZE);
                                 g_socUp = R_SUCCEEDED(ir);
                             }
-                            playCheckLog("wake: socket service restarted%s (try %d)\n", g_socUp ? "" : " - FAILED", wakeTries);
+                            if (soft) playCheckLog("wake: sockets made anew on the running socket service (try 1, no restart)\n");
+                            else playCheckLog("wake: socket service restarted%s (try %d)\n", g_socUp ? "" : " - FAILED", wakeTries);
                             if (!g_socUp) playCheckLog("wake: socInit %08lX%s\n", (unsigned long)ir, socBuf ? "" : " (no memory)");
                             if (g_socUp)
                             {
@@ -7871,7 +7882,7 @@ int main(int argc, char** argv)
                                        ended (the same crash in the service manager as the session
                                        pile-up before): no quick restart - the listening socket is
                                        tried every 50 ms meanwhile, a restart only 8 s on. */
-                                    playCheckLog("wake: no IP address yet right after the restart\n");
+                                    playCheckLog("wake: no IP address yet right after the %s\n", soft ? "new sockets" : "restart");
                                     lastWakeTry = osGetTime() + 11000;   /* (+ the 4 s below: 15 s) */
                                     noIpWait = true; ipSeenAt = 0; lastIpCheck = 0;
                                 }
