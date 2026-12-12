@@ -5323,7 +5323,9 @@ static void inputThread(void* arg)
             socklen_t flen = sizeof(from);
             ssize_t n = recvfrom(g_udpFd, msg, sizeof(msg), 0, (struct sockaddr*)&from, &flen);
             if (n <= 0) break;
-            g_netHeard++;
+            /* (no g_netHeard here: the PCs' knock datagram came through while TCP connections
+               did not - the 3DS then waited 20 s before restarting again, 12.12. - only a taken
+               connection counts) */
             lastUdpIn = osGetTime();
             wakeStamp(&g_wakeUdpAt);
             if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
@@ -7811,7 +7813,18 @@ int main(int argc, char** argv)
                             {
                                 u32 newIp = (u32)gethostid();   /* (before the threads go on) */
                                 if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
-                                else playCheckLog("wake: no IP address yet right after the restart\n");
+                                else
+                                {
+                                    /* No IP address yet: this socket service came up before the
+                                       network - its listening socket fails (error 1885) and
+                                       stays broken until the next restart; that came only 4 s
+                                       later, often twice: ~9 s until connected (12.12.). Again
+                                       in 0.5 s instead, not counted as one of the 3 tries. */
+                                    static u32 noIpTries = 0, noIpWake = 0;
+                                    if (noIpWake != g_wakeCount) { noIpWake = g_wakeCount; noIpTries = 0; }
+                                    playCheckLog("wake: no IP address yet right after the restart\n");
+                                    if (++noIpTries <= 12) { wakeTries--; lastWakeTry = osGetTime() - again + 500; }
+                                }
                                 g_sockGen++;   /* the threads make their sockets anew */
                                 heardAtTry = g_netHeard;
                                 if (!wakeRestartAt)
