@@ -499,6 +499,41 @@ static void setBlocking(int fd, bool on)
 
 static volatile bool g_netPause;   /* (defined below) */
 static volatile u32 g_sockGen;
+static volatile bool g_socUp;      /* (defined below) */
+
+/* The socket service may only be stopped (wake-up restart, quitting) while no thread is in
+   the middle of using it: a thread inside a socket call - or between looking at g_netPause and
+   making the call - while socExit closed the session and the shared memory went to a new
+   socInit could leave the socket service (and the kernel objects behind it) in a bad state.
+   Each thread that uses sockets holds a pass for each stretch of socket work (socEnter ..
+   socLeave); the main thread sets g_netPause and then waits until no pass is out before it
+   touches the service. Counted first, then g_netPause looked at (both sequentially
+   consistent): either the thread sees the pause, or the main thread sees the pass. */
+static volatile int g_socIn = 0;
+static bool socEnter(void)
+{
+    __atomic_add_fetch(&g_socIn, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_netPause, __ATOMIC_SEQ_CST) || !g_socUp)
+    {
+        __atomic_sub_fetch(&g_socIn, 1, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+static void socLeave(void)
+{
+    __atomic_sub_fetch(&g_socIn, 1, __ATOMIC_SEQ_CST);
+}
+/* (main thread) every pass back within `ms`? g_netPause must be set already */
+static bool socDrain(u32 ms)
+{
+    for (u32 t = 0; t < ms; t += 10)
+    {
+        if (__atomic_load_n(&g_socIn, __ATOMIC_SEQ_CST) == 0) return true;
+        svcSleepThread(10000000LL);
+    }
+    return __atomic_load_n(&g_socIn, __ATOMIC_SEQ_CST) == 0;
+}
 
 static bool sendAll(int fd, const void* buf, size_t len)
 {
@@ -802,7 +837,7 @@ static void removeParts(const char* path, int depth)
 static u64 g_playLogOpen = 0;             /* the game noted as started, not yet as ended */   /* the clock screen (link menu > Clock) */
 static volatile u32 g_sockGen = 0;               /* bumped after waking up: sockets are made anew */
 static volatile bool g_netPause = false;
-static bool g_socUp = false;   /* the socket service is started (main thread only) */         /* the socket service is being restarted: hands off */
+static volatile bool g_socUp = false;   /* the socket service is started (set by the main thread only) */         /* the socket service is being restarted: hands off */
 static volatile bool g_wokeUp = false;           /* woke up, not yet connected to melonDS again */
 static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
 static volatile u32 g_wakeConnectGen = 0;        /* ... at the last wake up */
@@ -3105,7 +3140,6 @@ static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1 };
    service restarts (a socket closed after the restart could hit a new socket with the same
    number). Nothing else is done under this lock. */
 static LightLock g_slotLock;
-static volatile bool g_slotBusy[SERVER_SLOTS];   /* a command is being answered */
 
 /* takes the connection of `slot` out and closes it (if it is still `fd`; -1: whatever is there) */
 static void slotClose(int slot, int fd)
@@ -3127,18 +3161,16 @@ static bool quickCommand(u16 cmd)
            cmd == LINK_CMD_OPTIONS;
 }
 
-static void serverThread(void* arg)
+/* one round of a server thread: accept, then the connection until it ends. Runs holding a
+   socket pass (socEnter): a restart of the socket service waits for it - the connection loop
+   leaves within ~10 ms of g_netPause (recvAll / sendAll look at it) */
+static bool serverRound(const int slot, u8* payload, u32* genp)
 {
-    const int slot = (int)(intptr_t)arg;
-    u8* payload = slot == 0 ? g_payload : (u8*)malloc(LINK_MAX_PAYLOAD + LINK_MAX_PATH + 64);
-    if (!payload) return;
-    u32 gen = g_sockGen;
-    while (g_running)
+    u32 gen = *genp;
     {
-        if (g_netPause) { svcSleepThread(20000000); continue; }
         if (gen != g_sockGen)
         {
-            gen = g_sockGen;
+            gen = *genp = g_sockGen;
             if (slot == 0)   /* one of them opens the listening socket anew */
             {
                 LightLock_Lock(&g_acceptLock);
@@ -3174,8 +3206,7 @@ static void serverThread(void* arg)
         LightLock_Unlock(&g_acceptLock);
         if (fd < 0)
         {
-            svcSleepThread(50 * 1000000LL);
-            continue;
+            return false;   /* nothing came: the caller sleeps 50 ms (without the pass) */
         }
 
         /* non-blocking: never block inside the shared socket service (see sendAll) */
@@ -3230,7 +3261,6 @@ static void serverThread(void* arg)
                 g_upRecvTicks += svcGetSystemTick() - r0;
             }
             bool ok;
-            g_slotBusy[slot] = true;
             if (quickCommand(h.cmd)) ok = handleCommand(fd, &h, payload, &ci);
             else
             {
@@ -3239,7 +3269,6 @@ static void serverThread(void* arg)
                 ok = handleCommand(fd, &h, payload, &ci);
                 LightLock_Unlock(&g_cmdLock);
             }
-            g_slotBusy[slot] = false;
             if (!ok) break;
             if (h.cmd == LINK_CMD_HELLO && ci >= 0 && g_slotCi[slot] != ci)
             {
@@ -3276,6 +3305,22 @@ static void serverThread(void* arg)
                 }
             }
         }
+    }
+    return true;
+}
+
+static void serverThread(void* arg)
+{
+    const int slot = (int)(intptr_t)arg;
+    u8* payload = slot == 0 ? g_payload : (u8*)malloc(LINK_MAX_PAYLOAD + LINK_MAX_PATH + 64);
+    if (!payload) return;
+    u32 gen = g_sockGen;
+    while (g_running)
+    {
+        if (!socEnter()) { svcSleepThread(20000000); continue; }   /* restart in progress */
+        bool worked = serverRound(slot, payload, &gen);
+        socLeave();
+        if (!worked) svcSleepThread(50 * 1000000LL);
     }
 }
 
@@ -4283,19 +4328,21 @@ static void videoRecvThread(void* arg)
     u32 gen = g_sockGen;   /* (the buffer size is read in openUdpSocket, also after a restart) */
     while (g_running)
     {
+        /* the socket work of this round holds a pass (see socEnter): a restart of the socket
+           service waits for it, and none starts while one is in progress */
+        if (!socEnter()) { svcSleepThread(20000000); continue; }
         if (gen != g_sockGen)
         {
             gen = g_sockGen;
             if (g_videoFd >= 0) close(g_videoFd);
             g_videoFd = openUdpSocket(LINK_VIDEO_PORT, 128 * 1024);
         }
-        if (g_netPause) { svcSleepThread(20000000); continue; }
         /* big transfer or SD card write: leave the socket service alone, even
            if packets keep coming (they wait in the buffer or get resent) */
-        if (g_bulkActive) { svcSleepThread(20000000); continue; }
+        if (g_bulkActive) { socLeave(); svcSleepThread(20000000); continue; }
         int got = 0;
         bool pushed = false;
-        while (got < 64)
+        while (got < 64 && !g_netPause)
         {
             u32 head = g_vringHead;
             u32 next = (head + 1) % VRING;
@@ -4390,6 +4437,7 @@ static void videoRecvThread(void* arg)
             __atomic_store_n(&g_vringHead, next, __ATOMIC_RELEASE);
             pushed = true;
         }
+        socLeave();   /* (no socket call below) */
         if (pushed) LightEvent_Signal(&g_vringEvent);   /* the decoder at once, not at its next look */
         rxTailCheck();
         /* nothing (more) there: sleep in our own thread (never block inside the
@@ -4911,7 +4959,8 @@ static void inputThread(void* arg)
     while (g_running)
     {
         u64 start = osGetTime();
-        if (g_netPause) { svcSleepThread(10000000); continue; }
+        /* this round's socket calls hold a pass (see socEnter); given back before the sleep */
+        if (!socEnter()) { svcSleepThread(10000000); continue; }
         if (gen != g_sockGen)
         {
             /* woke up: new socket, melonDS says hello again */
@@ -5171,6 +5220,7 @@ static void inputThread(void* arg)
         g_input.haveUdpPeer = havePeer;
         GUNLOCK();
 
+        socLeave();
         /* every millisecond: a press goes out at most 1 ms after the 3DS saw it */
         u64 el = osGetTime() - start;
         if (el < 1) svcSleepThread(1000000LL);
@@ -5379,8 +5429,16 @@ static void aptHookFunc(APT_HookType hook, void* param)
     }
     else if (hook == APTHOOK_ONSLEEP)
     {
-        svcCloseAll();
+        /* asleep the sessions are kept (nothing else needs them meanwhile - unlike the HOME
+           Menu): closing and opening all seven at every lid closing and opening was the same
+           pile of sessions through the service manager that crashed the 3DS before, and it came
+           in the middle of the system's own sleep and wake work. Background work only waits
+           (g_suspended), after the question in progress, if any, is answered. */
+        g_svcClosing = true;   /* (steps / Activity Log pieces: no next question) */
+        SVC_BEGIN();
         g_suspended = true;
+        SVC_END();
+        g_svcClosing = false;
         /* closed: tell melonDS right away (it pauses), before the WiFi goes */
         g_lidClosed = true;
         svcSleepThread(60000000LL);
@@ -5392,7 +5450,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
            is back, went with that restart a moment later anyway) */
         g_lidClosed = false;
         g_topRefresh = true;
-        svcOpenAll();
+        svcOpenAll();   /* (all still open after a sleep: only one that failed is tried again) */
         g_suspended = false;
         g_wakeConnectGen = g_connectGen;
         g_wokeUp = true;
@@ -6751,7 +6809,14 @@ int main(int argc, char** argv)
             if (hidKeysDown() & KEY_START) break;
             gspWaitForVBlank();
         }
+        /* the same order as at the normal end: the background thread (it may be in the middle
+           of a question to ptm) done before the services it uses go */
+        aptSetHomeAllowed(true);
+        playLogStopThread();
+        archiveWait();
         irrstExit();
+        svcCloseAll();
+        aptUnhook(&hookCookie);
         gfxExit();
         return 0;
     }
@@ -7274,47 +7339,70 @@ int main(int argc, char** argv)
                 else
                 {
                     if (!wifiSince) wifiSince = now;
-                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= 4000) && wakeTries < 40)
+                    /* (at most 3 restarts per wake: each one is a new session to the socket
+                       service and a new shared memory block for it - with no emulator coming
+                       back it went on every 4 s for 160 s, and the restarts piled up over
+                       several lid closings in the run that crashed the 3DS after quitting) */
+                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= 4000) && wakeTries < 3)
                     {
                         lastWakeTry = now;
                         wakeTries++;
                         STAGE("socket service restart");
-                        g_netPause = true;
-                        /* the threads step back: none inside a command any more (at most 2 s),
-                           and the others see the pause (they look every 10-20 ms) */
-                        for (int t = 0; t < 100; t++)
+                        __atomic_store_n(&g_netPause, true, __ATOMIC_SEQ_CST);
+                        /* every thread out of the socket service before it is touched (a
+                           command in progress: up to 3 s); if one is not, no restart now -
+                           closing the service under a thread inside it is far worse than a
+                           restart put off */
+                        if (!socDrain(3000))
                         {
-                            bool busy = false;
-                            for (int i = 0; i < SERVER_SLOTS; i++) busy |= g_slotBusy[i];
-                            if (!busy) break;
-                            svcSleepThread(20000000LL);
+                            playCheckLog("wake: socket restart put off - a thread is still in the socket service\n");
+                            __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
                         }
-                        svcSleepThread(60000000LL);
-                        /* close ALL the old sockets here (not in the threads): after the
-                           restart a new socket may get the same number again */
-                        for (int i = 0; i < SERVER_SLOTS; i++) slotClose(i, -1);
-                        LightLock_Lock(&g_acceptLock);
-                        if (g_listenFd >= 0) close(g_listenFd);
-                        g_listenFd = -1;
-                        LightLock_Unlock(&g_acceptLock);
-                        if (g_udpFd >= 0) close(g_udpFd);
-                        g_udpFd = -1;
-                        if (g_videoFd >= 0) close(g_videoFd);
-                        g_videoFd = -1;
-                        if (g_socUp) socExit();
-                        g_socUp = false;
-                        for (int t = 0; t < 5 && !g_socUp; t++)
+                        else
                         {
-                            if (t) svcSleepThread(100000000LL);
-                            g_socUp = R_SUCCEEDED(socInit(socBuf, SOC_BUFFERSIZE));
-                        }
-                        playCheckLog("wake: socket service restarted%s (try %d)\n", g_socUp ? "" : " - FAILED", wakeTries);
-                        g_netPause = false;
-                        if (g_socUp)
-                        {
-                            g_sockGen++;   /* the threads make their sockets anew */
-                            u32 newIp = (u32)gethostid();
-                            if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
+                            /* close ALL the old sockets here (not in the threads): after the
+                               restart a new socket may get the same number again */
+                            for (int i = 0; i < SERVER_SLOTS; i++) slotClose(i, -1);
+                            LightLock_Lock(&g_acceptLock);
+                            if (g_listenFd >= 0) close(g_listenFd);
+                            g_listenFd = -1;
+                            LightLock_Unlock(&g_acceptLock);
+                            if (g_udpFd >= 0) close(g_udpFd);
+                            g_udpFd = -1;
+                            if (g_videoFd >= 0) close(g_videoFd);
+                            g_videoFd = -1;
+                            Result xr = 0;
+                            if (g_socUp)
+                            {
+                                g_socUp = false;
+                                xr = socExit();
+                            }
+                            if (R_FAILED(xr))
+                            {
+                                /* the service did not confirm it let go of the shared memory: it may
+                                   still be mapped there. Never handed to the next socInit again (a
+                                   second block over the same memory) and never freed - a new one */
+                                static int retired = 0;   /* (1 MB each: a few at most) */
+                                playCheckLog("wake: socket service exit failed (%08lX) - its memory is left to it\n", (unsigned long)xr);
+                                socBuf = ++retired <= 4 ? (u32*)memalign(SOC_ALIGN, SOC_BUFFERSIZE) : NULL;
+                            }
+                            Result ir = 0;
+                            for (int t = 0; t < 5 && !g_socUp && socBuf; t++)
+                            {
+                                if (t) svcSleepThread(100000000LL);
+                                /* (a failed socInit undoes itself: no session or block is left) */
+                                ir = socInit(socBuf, SOC_BUFFERSIZE);
+                                g_socUp = R_SUCCEEDED(ir);
+                            }
+                            playCheckLog("wake: socket service restarted%s (try %d)\n", g_socUp ? "" : " - FAILED", wakeTries);
+                            if (!g_socUp) playCheckLog("wake: socInit %08lX%s\n", (unsigned long)ir, socBuf ? "" : " (no memory)");
+                            if (g_socUp)
+                            {
+                                u32 newIp = (u32)gethostid();   /* (before the threads go on) */
+                                if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
+                                g_sockGen++;   /* the threads make their sockets anew */
+                            }
+                            __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
                         }
                     }
                 }
@@ -8222,32 +8310,18 @@ int main(int argc, char** argv)
     g_quitting = true;
     g_sendBlocking = false;
     g_running = false;
+    /* no new socket work from here on (socEnter refuses); what is in progress ends by itself */
+    __atomic_store_n(&g_netPause, true, __ATOMIC_SEQ_CST);
     for (int t = 0; t < 50 && g_bulkActive; t++) svcSleepThread(20000000LL);
     const bool bulkStuck = g_bulkActive;
     if (bulkStuck) playCheckLog("quit: a transfer still hangs in the socket service\n");
-    LightLock_Lock(&g_acceptLock);   /* (not while a server thread is in accept) */
-    if (g_listenFd >= 0) close(g_listenFd);
-    g_listenFd = -1;
-    LightLock_Unlock(&g_acceptLock);
     threadJoin(inp, U64_MAX);
     threadJoin(vid, U64_MAX);
     threadJoin(vrx, U64_MAX);
     if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
     exitStep("input and video threads ended");
-    /* the server threads end (they see g_running) before the socket service goes. Their
-       connections end with a reset (SO_LINGER set when they were accepted); once more here for
-       one still open, in case (not if a transfer hangs in the socket service: it would wait) */
-    if (!bulkStuck)
-    {
-        LightLock_Lock(&g_slotLock);
-        for (int i = 0; i < SERVER_SLOTS; i++)
-            if (g_slotFd[i] >= 0)
-            {
-                struct linger lg = { 1, 0 };
-                setsockopt(g_slotFd[i], SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-            }
-        LightLock_Unlock(&g_slotLock);
-    }
+    /* the server threads end (they see g_running) before the socket service goes; each one
+       closes its own connection (reset: SO_LINGER set when it was accepted) */
     bool srvEnded = true;
     for (int i = 0; i < SERVER_SLOTS; i++)
         if (R_FAILED(threadJoin(srvs[i], bulkStuck ? 2000000000LL : 10000000000LL))) srvEnded = false;
@@ -8255,19 +8329,41 @@ int main(int argc, char** argv)
     threadFree(inp);
     threadFree(vid);
     threadFree(vrx);
-    for (int i = 0; i < SERVER_SLOTS; i++) threadFree(srvs[i]);   /* (not one still running) */
-    if (g_udpFd >= 0) close(g_udpFd);
-    if (g_videoFd >= 0) close(g_videoFd);
-    if (g_socUp) socExit();
-    g_socUp = false;
-    exitStep("sockets closed");
-    if (g_mvdReady) mvdstdExit();
-    irrstExit();
+    for (int i = 0; i < SERVER_SLOTS; i++) threadFree(srvs[i]);   /* (does nothing for one still running) */
+    /* The socket service and the system services are let go only if no thread can still be
+       inside them. A server thread that did not end (stuck in a call to the socket service or
+       the SD card) keeps them: closing a session under a thread inside it, or a handle it is
+       about to use, is what can leave the service manager or the kernel in a bad state - the
+       system closes whatever the app still holds when the process ends. */
+    const bool socIdle = srvEnded && socDrain(1000);
+    if (socIdle)
+    {
+        for (int i = 0; i < SERVER_SLOTS; i++) slotClose(i, -1);   /* (none should be left) */
+        LightLock_Lock(&g_acceptLock);
+        if (g_listenFd >= 0) close(g_listenFd);
+        g_listenFd = -1;
+        LightLock_Unlock(&g_acceptLock);
+        if (g_udpFd >= 0) close(g_udpFd);
+        g_udpFd = -1;
+        if (g_videoFd >= 0) close(g_videoFd);
+        g_videoFd = -1;
+        if (g_socUp) { g_socUp = false; socExit(); }
+        exitStep("sockets closed");
+    }
+    else
+        exitStep("sockets left to the system (a thread is still in the socket service)");
+    if (g_mvdReady) mvdstdExit();   /* (the video thread has ended) */
+    irrstExit();                    /* (the input thread has ended) */
     setTopBacklight(true);   /* (before the screen light service goes with the others) */
     setBottomBacklight(true);
-    /* the system services last, after every thread has ended */
-    svcCloseAll();
-    exitStep("services closed");
+    /* the system services last, after every thread that uses them has ended */
+    if (srvEnded)
+    {
+        svcCloseAll();
+        exitStep("services closed");
+    }
+    else
+        exitStep("services left to the system (a server thread is still running)");
     aptUnhook(&hookCookie);
     gfxExit();
     exitStep("done - back to the system");
