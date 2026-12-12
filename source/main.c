@@ -3051,7 +3051,7 @@ static int g_listenErr = 0;   /* errno of the last failed bind/listen (check log
 static int openListenSocket(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-    if (fd < 0) return fd;
+    if (fd < 0) { g_listenErr = 2000 + errno; return fd; }   /* (2000+: no socket at all) */
     int one = 1;   /* allow restarting right away (port may still be in TIME_WAIT) */
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr;
@@ -3098,7 +3098,18 @@ static int openUdpSocket(u16 port, int rcvbuf)
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
-    bind(fd, (struct sockaddr*)&addr, sizeof(addr));
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    /* Not bound, the socket still sends but never receives the PC's hello: after a socket
+       restart the port was sometimes not free yet for a few seconds, and the buttons went
+       nowhere (12.12.). Then no socket - the thread tries again shortly. */
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0)
+    {
+        static u32 fails = 0;
+        if (++fails <= 20) playCheckLog("udp: port %u not free (error %d) - again shortly\n", (unsigned)port, errno);
+        close(fd);
+        return -1;
+    }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     if (rcvbuf)
     {
@@ -4358,8 +4369,10 @@ static void videoRecvThread(void* arg)
         /* the socket work of this round holds a pass (see socEnter): a restart of the socket
            service waits for it, and none starts while one is in progress */
         if (!socEnter()) { svcSleepThread(20000000); continue; }
-        if (gen != g_sockGen)
+        static u64 vidRetryAt = 0;
+        if (gen != g_sockGen || (g_videoFd < 0 && osGetTime() - vidRetryAt >= 100))
         {
+            vidRetryAt = osGetTime();
             gen = g_sockGen;
             if (g_videoFd >= 0) close(g_videoFd);
             g_videoFd = openUdpSocket(LINK_VIDEO_PORT, 128 * 1024);
@@ -5001,8 +5014,11 @@ static void inputThread(void* arg)
             if (!anyConn || g_bulkActive || !lastUdpIn) lastUdpIn = tn;
             else if (tn - lastUdpIn > 3000) { udpDead = true; lastUdpIn = tn; }
         }
-        if (gen != g_sockGen || udpDead)
+        static u64 udpRetryAt = 0;
+        bool udpRetry = g_udpFd < 0 && osGetTime() - udpRetryAt >= 100;
+        if (gen != g_sockGen || udpDead || udpRetry)
         {
+            udpRetryAt = osGetTime();
             /* woke up: new socket, melonDS says hello again */
             if (udpDead) playCheckLog("input: no datagram from the PC for 3 s while connected - socket made anew (%lu)\n",
                                       (unsigned long)++udpRenewed);
