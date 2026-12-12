@@ -8068,7 +8068,11 @@ int main(int argc, char** argv)
                                    now - g_wakeUdpAt >= 3000 && g_wakeListenAt >= g_wakeAt &&
                                    now - g_wakeListenAt >= 3000;
                     bool wanted = wakeTries == 0 || !g_socUp || serviceBroken || (tcpDead && wakeTries < 2);
-                    if (wanted && now - wifiSince >= 300 && (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again) &&
+                    /* (the datagram case needs no further wait: the 15 s set after a restart
+                       without an address held it back - 12.12.: datagrams at +1.8 s, the
+                       connection only at +12 s) */
+                    if (wanted && now - wifiSince >= 300 &&
+                        (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again || (tcpDead && wakeTries < 2)) &&
                         (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
                         if (tcpDead && wakeTries > 0)
