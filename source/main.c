@@ -5710,8 +5710,92 @@ static void objectsLine(char* buf, size_t size)
              (long long)v[3], (long long)v[4], (long long)v[5], (long long)v[6]);
 }
 
+/* Handles held by every process (Luma3DS: svcControlProcess, PROCESSOP_GET_ALL_HANDLES). Every
+   crash at quitting (dumps 4-22) was the kernel out of its list entries while the service
+   manager made a port - something holds more and more kernel objects. A process whose handle
+   count climbs with the lid closings is the one. The first call notes the counts; later calls
+   name only the processes whose count changed since then. */
+static Result svcControlProcessLuma(Handle process, u32 op, u32 a, u32 b)
+{
+    register u32 r0 __asm__("r0") = process;
+    register u32 r1 __asm__("r1") = op;
+    register u32 r2 __asm__("r2") = a;
+    register u32 r3 __asm__("r3") = b;
+    __asm__ volatile("svc 0xB3" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3) : "r12", "memory");
+    return (Result)r0;
+}
+
+#define HANDLE_PROCS 64
+static u32 g_hPid[HANDLE_PROCS];
+static s32 g_hBase[HANDLE_PROCS];
+static char g_hName[HANDLE_PROCS][9];
+static int g_hCount = -1;   /* -1: not noted yet */
+
+static void handlesSurvey(const char* when)
+{
+    static u32* buf = NULL;
+    if (!buf) buf = (u32*)malloc(32768 * sizeof(u32));   /* (a table holds at most 32767) */
+    if (!buf) return;
+    static u32 g_myPid = 0xFFFFFFFFu;
+    if (g_myPid == 0xFFFFFFFFu) svcGetProcessId(&g_myPid, CUR_PROCESS_HANDLE);
+    u32 pids[HANDLE_PROCS];
+    s32 n = 0;
+    if (R_FAILED(svcGetProcessList(&n, pids, HANDLE_PROCS))) { playCheckLog("handles: process list not readable\n"); return; }
+    if (n > HANDLE_PROCS) n = HANDLE_PROCS;
+    char line[1400];
+    int len = snprintf(line, sizeof(line), "handles %s:", when);
+    s32 total = 0, totalBase = 0;
+    bool first = g_hCount < 0;
+    for (s32 i = 0; i < n; i++)
+    {
+        Handle h = 0;
+        if (R_FAILED(svcOpenProcess(&h, pids[i]))) continue;
+        s32 c = (s32)svcControlProcessLuma(h, 0 /* PROCESSOP_GET_ALL_HANDLES */, (u32)buf, 0);
+        char name[9] = { 0 };
+        s64 nm = 0;
+        if (R_SUCCEEDED(svcGetProcessInfo(&nm, h, 0x10000))) memcpy(name, &nm, 8);
+        svcCloseHandle(h);
+        if (c < 0) continue;
+        if (pids[i] == g_myPid) c--;   /* (the handle opened here for asking) */
+        total += c;
+        if (first)
+        {
+            if (g_hCount < 0) g_hCount = 0;
+            if (g_hCount < HANDLE_PROCS)
+            {
+                g_hPid[g_hCount] = pids[i];
+                g_hBase[g_hCount] = c;
+                memcpy(g_hName[g_hCount], name, 9);
+                g_hCount++;
+            }
+            if (len < (int)sizeof(line) - 24) len += snprintf(line + len, sizeof(line) - len, " %s %ld", name, (long)c);
+            continue;
+        }
+        int k = -1;
+        for (int j = 0; j < g_hCount; j++) if (g_hPid[j] == pids[i]) { k = j; break; }
+        if (k < 0)
+        {
+            if (len < (int)sizeof(line) - 30) len += snprintf(line + len, sizeof(line) - len, " %s %ld (new)", name, (long)c);
+        }
+        else
+        {
+            totalBase += g_hBase[k];
+            if (c != g_hBase[k] && len < (int)sizeof(line) - 30)
+                len += snprintf(line + len, sizeof(line) - len, " %s %+ld", name, (long)(c - g_hBase[k]));
+        }
+    }
+    if (first) snprintf(line + len, sizeof(line) - len, " - %ld in all\n", (long)total);
+    else snprintf(line + len, sizeof(line) - len, " - %ld in all (%+ld since the start)\n", (long)total, (long)(total - totalBase));
+    playCheckLog("%s", line);
+}
+
 static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 wake, bool greeted)
 {
+    {
+        char w[24];
+        snprintf(w, sizeof(w), "wake %lu", (unsigned long)wake);
+        handlesSurvey(w);
+    }
     {
         char o[200];
         objectsLine(o, sizeof(o));
@@ -7355,6 +7439,7 @@ int main(int argc, char** argv)
                 objectsLine(o, sizeof(o));
                 playCheckLog("start: 3DS on for %lu min (without sleep); %s\n",
                              (unsigned long)(svcGetSystemTick() / SYSCLOCK_ARM11 / 60), o);
+                handlesSurvey("at the start");
             }
         }
         InputState in;
