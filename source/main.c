@@ -839,6 +839,7 @@ static volatile u32 g_sockGen = 0;               /* bumped after waking up: sock
 static volatile bool g_netPause = false;
 static volatile bool g_socUp = false;   /* the socket service is started (set by the main thread only) */         /* the socket service is being restarted: hands off */
 static volatile bool g_wokeUp = false;           /* woke up, not yet connected to melonDS again */
+static volatile u32 g_netHeard = 0;   /* counts up when a PC got through (a connection taken, a datagram) */
 static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
 static volatile u32 g_wakeConnectGen = 0;        /* ... at the last wake up */
 static volatile u32 g_wakeCount = 0;             /* counts the wake ups (the restart tries start over at each) */
@@ -3238,6 +3239,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         g_slotFd[slot] = fd;
         LightLock_Unlock(&g_slotLock);
         int ci = -1;
+        g_netHeard++;
         u64 connStart = osGetTime();
         playCheckLog("connection: slot %d accepted %s (%lu ms after the start)\n", slot, inet_ntoa(peer.sin_addr),
                      (unsigned long)(connStart - g_appStart));
@@ -5060,6 +5062,7 @@ static void inputThread(void* arg)
             socklen_t flen = sizeof(from);
             ssize_t n = recvfrom(g_udpFd, msg, sizeof(msg), 0, (struct sockaddr*)&from, &flen);
             if (n <= 0) break;
+            g_netHeard++;
             if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
             {
                 /* + which emulator it is (older ones: the active one) */
@@ -6865,6 +6868,7 @@ int main(int argc, char** argv)
     bool savedZoom = g_zoom;
     int menuCursor = 0, menuTop = 0, linkCursor = 0, clockCursor = 0, timeCursor = 0;
     u64 lastStateRead = 0, lastBatteryRead = 0, lastWakeTry = 0, lastWakeCheck = 0, wifiSince = 0;
+    u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
     bool sleepApplied = false, keepAwakeApplied = false, wasLidDark = false;
@@ -7352,7 +7356,15 @@ int main(int argc, char** argv)
                     /* (with the socket service down after a failed start, starting it is tried
                        on - a failed socInit leaves nothing behind - or the app would stay without
                        network until the next lid closing) */
-                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= 4000) &&
+                    /* Again only if nothing got through since the last restart: a PC that got a
+                       connection or sent a datagram shows the service works - it only takes a
+                       while to greet (it notices the old connection is dead, then knocks on the
+                       ports). A restart then closed exactly the connection it was making:
+                       10-20 s until "connected" after opening the lid (12.12.). Only after 20 s
+                       without a greeting once more. */
+                    bool heard = wakeTries > 0 && g_netHeard != heardAtTry;
+                    u32 again = heard ? 20000 : 4000;
+                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= again) &&
                         (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
                         lastWakeTry = now;
@@ -7413,6 +7425,7 @@ int main(int argc, char** argv)
                                 u32 newIp = (u32)gethostid();   /* (before the threads go on) */
                                 if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
                                 g_sockGen++;   /* the threads make their sockets anew */
+                                heardAtTry = g_netHeard;
                             }
                             __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
                         }
