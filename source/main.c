@@ -843,6 +843,18 @@ static volatile u32 g_netHeard = 0;   /* counts up when a PC got through (a conn
 static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
 static volatile u32 g_wakeConnectGen = 0;        /* ... at the last wake up */
 static volatile u32 g_wakeCount = 0;             /* counts the wake ups (the restart tries start over at each) */
+/* where the time goes after a wake up (check log, one line per wake): when it woke (the
+   hook), and the first of each step after it - 0: not yet. Set by the thread that sees it */
+static volatile u64 g_wakeAt = 0;
+static volatile u64 g_wakeListenAt = 0;   /* listening anew after the first restart */
+static volatile u64 g_wakeUdpAt = 0;      /* the first datagram from a PC */
+static volatile u64 g_wakeTcpAt = 0;      /* the first connection taken */
+static volatile u64 g_wakeGreetAt = 0;    /* the first greeting (HELLO) */
+static volatile int g_wakeGreetCi = -1;
+static void wakeStamp(volatile u64* at)
+{
+    if (g_wakeAt && !*at) *at = osGetTime();
+}
 /* save backups on the PC, listed on the 3DS (guarded by g_lock) */
 #define BAK_MAX 14
 static volatile bool g_bakOpen = false, g_bakWaiting = false;
@@ -1810,6 +1822,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             if (client != LINK_CLIENT_AZAHAR) client = LINK_CLIENT_MELONDS;
             *ci = CI(client);
             g_connected[*ci] = true;
+            if (g_wakeAt && !g_wakeGreetAt) g_wakeGreetCi = *ci;
+            wakeStamp(&g_wakeGreetAt);   /* (before g_connectGen: the main loop reports on it) */
             g_connectGen++;
             g_playingTid[*ci] = 0;   /* told anew by this connection */
             /* it becomes the active one if that one is not connected (or it is it anyway),
@@ -3169,25 +3183,30 @@ static bool quickCommand(u16 cmd)
 static bool serverRound(const int slot, u8* payload, u32* genp)
 {
     u32 gen = *genp;
+    static u64 reopenAt = 0;   /* (slot 0) the listening socket was last made anew */
     {
         if (gen != g_sockGen)
         {
             gen = *genp = g_sockGen;
             if (slot == 0)   /* one of them opens the listening socket anew */
             {
+                reopenAt = osGetTime();
                 LightLock_Lock(&g_acceptLock);
                 if (g_listenFd >= 0) close(g_listenFd);
                 g_listenFd = openListenSocket();
                 LightLock_Unlock(&g_acceptLock);
+                if (g_listenFd >= 0) wakeStamp(&g_wakeListenAt);
+                else playCheckLog("listen: no port free after the socket restart - again in 100 ms\n");
             }
         }
         if (slot == 0 && g_listenFd < 0 && g_running)
         {
-            /* the port was not free: again every half second (not while the app ends) */
+            /* the port was not free: again every half second (not while the app ends) - in the
+               first 5 s after a socket restart every 100 ms (a PC knocks right then) */
             static u64 lastTry = 0, firstFail = 0;
             u64 now = osGetTime();
             if (!firstFail) firstFail = now;
-            if (now - lastTry >= 500)
+            if (now - lastTry >= (reopenAt && now - reopenAt < 5000 ? 100u : 500u))
             {
                 lastTry = now;
                 LightLock_Lock(&g_acceptLock);
@@ -3195,6 +3214,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
                 LightLock_Unlock(&g_acceptLock);
                 if (g_listenFd >= 0)
                 {
+                    wakeStamp(&g_wakeListenAt);
                     playCheckLog("listen: port %d free after %lu ms\n", g_listenPort, (unsigned long)(now - firstFail));
                     firstFail = 0;
                 }
@@ -3240,6 +3260,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         LightLock_Unlock(&g_slotLock);
         int ci = -1;
         g_netHeard++;
+        wakeStamp(&g_wakeTcpAt);
         u64 connStart = osGetTime();
         playCheckLog("connection: slot %d accepted %s (%lu ms after the start)\n", slot, inet_ntoa(peer.sin_addr),
                      (unsigned long)(connStart - g_appStart));
@@ -5063,6 +5084,7 @@ static void inputThread(void* arg)
             ssize_t n = recvfrom(g_udpFd, msg, sizeof(msg), 0, (struct sockaddr*)&from, &flen);
             if (n <= 0) break;
             g_netHeard++;
+            wakeStamp(&g_wakeUdpAt);
             if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
             {
                 /* + which emulator it is (older ones: the active one) */
@@ -5413,6 +5435,27 @@ static void setTopBacklight(bool on)
     g_topOff = !on;
 }
 
+/* the check log's line for one wake up: ms from the wake (the hook) to each step - "-" for a
+   step that did not come. greeted: written at the greeting, else 30 s after the wake */
+static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 wake, bool greeted)
+{
+    const u64 w = g_wakeAt;
+    if (!w) return;
+    char part[6][16];
+    const u64 at[6] = { wifiAt, restartAt, g_wakeListenAt, g_wakeUdpAt, g_wakeTcpAt, g_wakeGreetAt };
+    for (int i = 0; i < 6; i++)
+    {
+        if (at[i] >= w) snprintf(part[i], sizeof(part[i]), "+%lu", (unsigned long)(at[i] - w));
+        else snprintf(part[i], sizeof(part[i]), "-");
+    }
+    const int ci = g_wakeGreetCi;
+    playCheckLog("wake %lu timing (ms after waking): wifi %s, socket restart %s (took %lu, %d tries), listening %s "
+                 "(port %d), first datagram %s, first connection %s, greeting %s%s\n",
+                 (unsigned long)wake, part[0], part[1], (unsigned long)restartMs, tries, part[2], g_listenPort,
+                 part[3], part[4], part[5],
+                 greeted ? (ci == 1 ? " (Azahar)" : ci == 0 ? " (melonDS)" : "") : " (none within 30 s)");
+}
+
 /* going to the HOME menu (or closing): both screens on, the main loop
    switches them off again afterwards if the settings say so */
 static void aptHookFunc(APT_HookType hook, void* param)
@@ -5457,6 +5500,9 @@ static void aptHookFunc(APT_HookType hook, void* param)
         svcOpenAll();   /* (all still open after a sleep: only one that failed is tried again) */
         g_suspended = false;
         g_wakeConnectGen = g_connectGen;
+        g_wakeListenAt = g_wakeUdpAt = g_wakeTcpAt = g_wakeGreetAt = 0;
+        g_wakeGreetCi = -1;
+        g_wakeAt = osGetTime();
         g_wakeCount++;
         g_wokeUp = true;
     }
@@ -6871,6 +6917,10 @@ int main(int argc, char** argv)
     u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
+    /* this wake's timing (main thread's part; the rest in g_wake*At): WiFi back, the first
+       socket restart done and how long it took; reported: the line was written */
+    u64 wakeWifiAt = 0, wakeRestartAt = 0, wakeRestartMs = 0;
+    bool wakeReported = true;
     bool sleepApplied = false, keepAwakeApplied = false, wasLidDark = false;
     bool isNew3DS = false;
     APT_CheckNew3DS(&isNew3DS);
@@ -7337,18 +7387,40 @@ int main(int argc, char** argv)
             u64 now = osGetTime();
             /* a new wake up: its own restarts (the count of a wake without an emulator coming
                back stayed at the limit, and the next wakes got no restart at all) */
-            if (wakeSeen != g_wakeCount) { wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; }
+            if (wakeSeen != g_wakeCount)
+            {
+                wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0;
+                wakeWifiAt = wakeRestartAt = wakeRestartMs = 0;
+                wakeReported = false;
+            }
             /* done once an emulator connected anew after the wake up - not when one still
                counts as connected from before the sleep (that connection is dead; the test:
                "waiting" for both after closing and opening, until 3DS Link restarted) */
-            if (g_connectGen != g_wakeConnectGen) { g_wokeUp = false; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; }
-            else if (now - lastWakeCheck >= 250)
+            if (g_connectGen != g_wakeConnectGen)
+            {
+                g_wokeUp = false;
+                if (!wakeReported)
+                {
+                    wakeReport(wakeTries, wakeWifiAt, wakeRestartAt, wakeRestartMs, g_wakeCount, true);
+                    wakeReported = true;
+                }
+                wakeTries = 0; wakePutOffs = 0; wifiSince = 0;
+            }
+            else if (!wakeReported && g_wakeAt && now - g_wakeAt >= 30000)
+            {
+                /* no greeting within 30 s: the line with what came so far (the restarts go on) */
+                wakeReport(wakeTries, wakeWifiAt, wakeRestartAt, wakeRestartMs, g_wakeCount, false);
+                wakeReported = true;
+            }
+            /* (every 100 ms: the WiFi's return is seen sooner - the status question is quick) */
+            if (g_wokeUp && now - lastWakeCheck >= 100)
             {
                 lastWakeCheck = now;
                 if (!wifiConnected()) wifiSince = 0;
                 else
                 {
                     if (!wifiSince) wifiSince = now;
+                    if (!wakeWifiAt) wakeWifiAt = now;
                     /* (at most 3 restarts per wake: each one is a new session to the socket
                        service and a new shared memory block for it - with no emulator coming
                        back it went on every 4 s for 160 s, and the restarts piled up over
@@ -7369,6 +7441,7 @@ int main(int argc, char** argv)
                     {
                         lastWakeTry = now;
                         wakeTries++;
+                        u64 restartFrom = osGetTime();
                         STAGE("socket service restart");
                         __atomic_store_n(&g_netPause, true, __ATOMIC_SEQ_CST);
                         /* every thread out of the socket service before it is touched (a
@@ -7426,6 +7499,11 @@ int main(int argc, char** argv)
                                 if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
                                 g_sockGen++;   /* the threads make their sockets anew */
                                 heardAtTry = g_netHeard;
+                                if (!wakeRestartAt)
+                                {
+                                    wakeRestartAt = osGetTime();
+                                    wakeRestartMs = wakeRestartAt - restartFrom;
+                                }
                             }
                             __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
                         }
