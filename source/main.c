@@ -841,6 +841,7 @@ static volatile bool g_socUp = false;   /* the socket service is started (set by
 static volatile bool g_wokeUp = false;           /* woke up, not yet connected to melonDS again */
 static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
 static volatile u32 g_wakeConnectGen = 0;        /* ... at the last wake up */
+static volatile u32 g_wakeCount = 0;             /* counts the wake ups (the restart tries start over at each) */
 /* save backups on the PC, listed on the 3DS (guarded by g_lock) */
 #define BAK_MAX 14
 static volatile bool g_bakOpen = false, g_bakWaiting = false;
@@ -5453,6 +5454,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
         svcOpenAll();   /* (all still open after a sleep: only one that failed is tried again) */
         g_suspended = false;
         g_wakeConnectGen = g_connectGen;
+        g_wakeCount++;
         g_wokeUp = true;
     }
 }
@@ -6863,7 +6865,8 @@ int main(int argc, char** argv)
     bool savedZoom = g_zoom;
     int menuCursor = 0, menuTop = 0, linkCursor = 0, clockCursor = 0, timeCursor = 0;
     u64 lastStateRead = 0, lastBatteryRead = 0, lastWakeTry = 0, lastWakeCheck = 0, wifiSince = 0;
-    int wakeTries = 0;
+    int wakeTries = 0, wakePutOffs = 0;
+    u32 wakeSeen = 0;
     bool sleepApplied = false, keepAwakeApplied = false, wasLidDark = false;
     bool isNew3DS = false;
     APT_CheckNew3DS(&isNew3DS);
@@ -7328,10 +7331,13 @@ int main(int argc, char** argv)
         if (g_wokeUp)
         {
             u64 now = osGetTime();
+            /* a new wake up: its own restarts (the count of a wake without an emulator coming
+               back stayed at the limit, and the next wakes got no restart at all) */
+            if (wakeSeen != g_wakeCount) { wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; }
             /* done once an emulator connected anew after the wake up - not when one still
                counts as connected from before the sleep (that connection is dead; the test:
                "waiting" for both after closing and opening, until 3DS Link restarted) */
-            if (g_connectGen != g_wakeConnectGen) { g_wokeUp = false; wakeTries = 0; wifiSince = 0; }
+            if (g_connectGen != g_wakeConnectGen) { g_wokeUp = false; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; }
             else if (now - lastWakeCheck >= 250)
             {
                 lastWakeCheck = now;
@@ -7343,7 +7349,11 @@ int main(int argc, char** argv)
                        service and a new shared memory block for it - with no emulator coming
                        back it went on every 4 s for 160 s, and the restarts piled up over
                        several lid closings in the run that crashed the 3DS after quitting) */
-                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= 4000) && wakeTries < 3)
+                    /* (with the socket service down after a failed start, starting it is tried
+                       on - a failed socInit leaves nothing behind - or the app would stay without
+                       network until the next lid closing) */
+                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= 4000) &&
+                        (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
                         lastWakeTry = now;
                         wakeTries++;
@@ -7357,6 +7367,8 @@ int main(int argc, char** argv)
                         {
                             playCheckLog("wake: socket restart put off - a thread is still in the socket service\n");
                             __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
+                            /* nothing restarted: not counted as one of the 3 (a few times at most) */
+                            if (++wakePutOffs <= 5) wakeTries--;
                         }
                         else
                         {
@@ -8315,11 +8327,15 @@ int main(int argc, char** argv)
     for (int t = 0; t < 50 && g_bulkActive; t++) svcSleepThread(20000000LL);
     const bool bulkStuck = g_bulkActive;
     if (bulkStuck) playCheckLog("quit: a transfer still hangs in the socket service\n");
-    threadJoin(inp, U64_MAX);
+    /* the input thread and the picture receiver only make quick socket calls - but one queued
+       behind a transfer stuck in the socket service would wait as long as it: bounded, like the
+       server threads (not ended: what they use is left to the system below) */
+    const s64 netJoinNs = bulkStuck ? 1000000000LL : 5000000000LL;
+    const bool inpEnded = R_SUCCEEDED(threadJoin(inp, netJoinNs));
     threadJoin(vid, U64_MAX);
-    threadJoin(vrx, U64_MAX);
+    const bool vrxEnded = R_SUCCEEDED(threadJoin(vrx, netJoinNs));
     if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
-    exitStep("input and video threads ended");
+    exitStep(inpEnded && vrxEnded ? "input and video threads ended" : "input or picture thread still in the socket service");
     /* the server threads end (they see g_running) before the socket service goes; each one
        closes its own connection (reset: SO_LINGER set when it was accepted) */
     bool srvEnded = true;
@@ -8330,12 +8346,13 @@ int main(int argc, char** argv)
     threadFree(vid);
     threadFree(vrx);
     for (int i = 0; i < SERVER_SLOTS; i++) threadFree(srvs[i]);   /* (does nothing for one still running) */
+    const bool allEnded = srvEnded && inpEnded && vrxEnded;
     /* The socket service and the system services are let go only if no thread can still be
        inside them. A server thread that did not end (stuck in a call to the socket service or
        the SD card) keeps them: closing a session under a thread inside it, or a handle it is
        about to use, is what can leave the service manager or the kernel in a bad state - the
        system closes whatever the app still holds when the process ends. */
-    const bool socIdle = srvEnded && socDrain(1000);
+    const bool socIdle = allEnded && socDrain(1000);
     if (socIdle)
     {
         for (int i = 0; i < SERVER_SLOTS; i++) slotClose(i, -1);   /* (none should be left) */
@@ -8353,17 +8370,17 @@ int main(int argc, char** argv)
     else
         exitStep("sockets left to the system (a thread is still in the socket service)");
     if (g_mvdReady) mvdstdExit();   /* (the video thread has ended) */
-    irrstExit();                    /* (the input thread has ended) */
+    if (inpEnded) irrstExit();      /* (the input thread has ended) */
     setTopBacklight(true);   /* (before the screen light service goes with the others) */
     setBottomBacklight(true);
     /* the system services last, after every thread that uses them has ended */
-    if (srvEnded)
+    if (allEnded)
     {
         svcCloseAll();
         exitStep("services closed");
     }
     else
-        exitStep("services left to the system (a server thread is still running)");
+        exitStep("services left to the system (a thread is still running)");
     aptUnhook(&hookCookie);
     gfxExit();
     exitStep("done - back to the system");
