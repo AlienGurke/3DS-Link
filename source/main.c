@@ -907,6 +907,26 @@ static volatile u32 g_rotShownNo = 0;
 static volatile u32 g_rotDropped = 0;
 #define ROT_FULL(no) ((u32)(no) - g_rotShownNo >= ROT_SLOTS)
 static volatile u64 g_rotDue[ROT_SLOTS];   /* when to show it (osGetTime) */
+/* The video session: counts up when the pictures in the ring stop belonging to what comes
+   now - a game started from here, a game started or ended in the emulator, a new connection,
+   the other emulator. Each slot keeps the session it was decoded in; the main loop shows
+   only pictures of the current one, and the 3DS Link screen until there is one (after a
+   game start the last picture of the game before stood on both screens - the ring slot on
+   the screen and its top picture were still those of the old session) */
+static volatile u32 g_vidEpoch = 1;
+static volatile u32 g_rotEpoch[ROT_SLOTS];
+/* H.264: a key frame is asked for (LINK_INPUT_NEEDKEY) until one of this session is decoded
+   - a picture that does not change goes out only once, and one decoded just before the
+   session changed here is not shown */
+static volatile bool g_vidKeyWanted = false;
+/* main loop: the session whose pictures it shows, and whether one of it is on the screen */
+static u32 g_picEpoch = 0;
+static bool g_picValid = false;
+static void videoNewEpoch(void)
+{
+    __sync_fetch_and_add(&g_vidEpoch, 1);
+    g_vidKeyWanted = true;
+}
 static volatile u64 g_rotMade[ROT_SLOTS];  /* when it was decoded */
 static volatile u32 g_rotSrc[ROT_SLOTS];   /* the PC's time of it (0 = unknown) */
 static volatile u32 g_h264Glitched = 0;   /* frames decoded although one before got lost */
@@ -1044,6 +1064,7 @@ static void switchActive(u32 client)
     g_h264Reset = true;
     g_rxReset = true;
     g_lastVideoTime = 0;
+    videoNewEpoch();
     g_clientChanged = true;
 }
 
@@ -1258,6 +1279,7 @@ static void requestLaunch(int idx)
     g_gameStarted = true;
     g_launchPending = true;
     g_menuOpen = false;
+    videoNewEpoch();   /* no picture of the game before (the text until the new one's first) */
 }
 
 /* the favourites key of a 3DS game */
@@ -1395,6 +1417,7 @@ static void requestLaunchLib(int idx)
     g_gameStarted = true;
     g_launchPending = true;
     g_menuOpen = false;
+    videoNewEpoch();   /* no picture of the game before (the text until the new one's first) */
 }
 
 /* ------------------------------------------------------------------ */
@@ -1836,6 +1859,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                     g_rxReset = true;
                     setVideoGeometry(client);
                     g_lastVideoTime = 0;
+                    videoNewEpoch();
                     g_tcpConnected = true;
                 }
                 else switchActive(client);
@@ -2203,7 +2227,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             g_launchPending = false;
             snprintf(g_currentGame, sizeof(g_currentGame), "%s", name);
             if (same) g_sessionSame = true;
-            else { g_gameStarted = true; g_sessionNew = true; }
+            else { g_gameStarted = true; g_sessionNew = true; videoNewEpoch(); }   /* another game */
         }
         else if (g_gameStarted && !g_launchPending)
         {
@@ -2212,6 +2236,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             g_currentGame[0] = 0;
             g_sessionEnded = true;
             g_lastVideoTime = 0;   /* its last picture is not shown again */
+            videoNewEpoch();       /* (neither when the next game starts) */
         }
         GUNLOCK();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
@@ -3736,6 +3761,7 @@ static void presentFrame(void)
     u64 now = osGetTime();
     memcpy(g_rotImage[slot], g_dsBack, sizeof(g_dsBack));
     g_rotBottomOf[slot] = (u8)slot;
+    g_rotEpoch[slot] = g_vidEpoch;
     /* the top screen (tiles): already turned like its framebuffer */
     const u32 layout = g_tileLayout;
     const bool top = (layout & LINK_FRAME_TOP) != 0, stereo = top && (layout & LINK_FRAME_STEREO);
@@ -3870,7 +3896,11 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
     bool restart = gen != g_paceGen;
     gen = g_paceGen;
     if (restart || !have) playCheckLog("video: picture timing %s\n", paceName());
-    if (!have || restart || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
+    /* a new video session (g_vidEpoch): its pictures are measured on their own */
+    static u32 epoch = 0;
+    bool newEpoch = epoch != g_vidEpoch;
+    epoch = g_vidEpoch;
+    if (!have || restart || newEpoch || rel < -5000 || rel > 5000) { have = true; base = d; rel = 0; n = 0; pos = 0; }
     /* 97 of 100 recent pictures were here by then (tiles vary more in size than H.264);
        fast: 75 of 100. At most 50 ms extra (fast 20, smooth 150 - it waits out the WiFi's
        pauses on purpose). (A cap of one refresh was tried 11.12.: pictures later than that
@@ -4009,12 +4039,24 @@ static bool h264Decode(u32 size)
                                 part += sizeof(g_topRight[0]);
                             }
                         }
+                        const u32 epoch = g_vidEpoch;
+                        const int prevSlot = (slot + ROT_SLOTS - 1) % ROT_SLOTS;
                         if (bottom)
                         {
                             memcpy(g_rotImage[slot], part, sizeof(g_rotImage[0]));
                             g_rotBottomOf[slot] = (u8)slot;
                         }
-                        else g_rotBottomOf[slot] = g_rotBottomOf[(slot + ROT_SLOTS - 1) % ROT_SLOTS];
+                        else if (g_rotEpoch[prevSlot] == epoch && g_rotWritten != 0)
+                            g_rotBottomOf[slot] = g_rotBottomOf[prevSlot];
+                        else
+                        {
+                            /* no bottom screen of this session yet: black, not the last one
+                               of the session before */
+                            memset(g_rotImage[slot], 0, sizeof(g_rotImage[0]));
+                            g_rotBottomOf[slot] = (u8)slot;
+                        }
+                        g_rotEpoch[slot] = epoch;
+                        if (g_h264Key) g_vidKeyWanted = false;
                         g_topHas[slot] = top;
                         g_topStereo[slot] = stereo;
                         g_rotMade[slot] = now;
@@ -5212,7 +5254,7 @@ static void inputThread(void* arg)
             LightLock_Unlock(&g_ackLock);
             /* a frame could not be rebuilt: ask for a key frame right away (a changed flag
                goes out at once) instead of letting the PC work it out from the receipts */
-            if (g_rotMode && g_h264Broken && g_tcpConnected) p.flags |= LINK_INPUT_NEEDKEY;
+            if (g_rotMode && (g_h264Broken || g_vidKeyWanted) && g_tcpConnected) p.flags |= LINK_INPUT_NEEDKEY;
 
             /* Only send what is new: a change of the input goes out at once (and
                twice more, in case one gets lost on the WiFi); receipts for the
@@ -7134,6 +7176,22 @@ int main(int argc, char** argv)
             const u64 mOverdue = paceFast ? 33 : 50, mNoLock = paceFast ? 25 : 8;
             const u32 queueMax = paceFast ? 3 : ROT_SLOTS - 3;
             if (w - shownNo > 1000) g_rotShownNo = shownNo = w - 1;   /* restarted */
+            /* a new video session (see g_vidEpoch): nothing of the one before is shown, and
+               its timing is not the measure for the new pictures (the picture lock to the
+               last one shown, the PC's time stamps - a new game's start from 0) */
+            const u32 epoch = g_vidEpoch;
+            if (epoch != g_picEpoch)
+            {
+                g_picEpoch = epoch;
+                g_picValid = false;
+                prevSrc = 0;
+                prevShown = 0;
+                heldMin = 0x7FFFFFFF;
+                heldN = 0;
+                advance = false;
+            }
+            u32 staleTo = 0;
+            bool stale = false;
             u32 first = shownNo + 1;
             if (w >= ROT_SLOTS - 1 && first < w - (ROT_SLOTS - 2)) first = w - (ROT_SLOTS - 2);
             int pick = -1;
@@ -7142,6 +7200,9 @@ int main(int argc, char** argv)
             for (u32 no = first; no != w + 1 && (s32)(w - no) >= 0; no++)
             {
                 int slot = (int)(no % ROT_SLOTS);
+                /* (decoded before the session changed: passed over; the ones after it are
+                   newer - the ring is filled in order) */
+                if (g_rotEpoch[slot] != epoch) { staleTo = no; stale = true; continue; }
                 u64 due = g_rotDue[slot];
                 u32 src = g_rotSrc[slot];
                 s32 gap = (s32)(src - prevSrc);
@@ -7172,6 +7233,14 @@ int main(int argc, char** argv)
                    are due still take its place) */
                 if (ok) { pick = slot; pickNo = no; pickForced = false; }
                 else if (w - shownNo >= queueMax && (!paceSmooth || pick < 0)) { pick = slot; pickNo = no; pickForced = true; }
+            }
+            if (pick < 0 && stale)
+            {
+                /* only pictures of the session before: their room is free again (the slot on
+                   the screen is not shown meanwhile - g_picValid) */
+                shownNo = staleTo;
+                __sync_synchronize();
+                g_rotShownNo = staleTo;
             }
             if (pick >= 0 && pickForced) g_rotQueueFull++;   /* (check log) */
             if (pick >= 0)
@@ -7233,6 +7302,7 @@ int main(int argc, char** argv)
                 __sync_synchronize();
                 g_rotShownNo = pickNo;   /* (after g_rotIdx: the decoder may now fill the slot before) */
                 newPicture = true;
+                g_picValid = true;
                 if (!g_rotMode) memcpy(g_dsImage, g_rotImage[pick], sizeof(g_dsImage));   /* tiles */
                 else if (g_vidW != 320)
                 {
@@ -7249,6 +7319,10 @@ int main(int argc, char** argv)
                 }
             }
         }
+
+        /* nothing of this video session on the screen yet: the 3DS Link screen (not the slot
+           of the session before) */
+        if (!g_picValid) haveVideo = false;
 
         /* redraw when something changed; both buffers need it (double buffering) */
         static bool lastSizeShow = false;
