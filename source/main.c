@@ -3047,6 +3047,7 @@ static int g_listenFd = -1;
 static void playCheckLog(const char* fmt, ...);
 static int g_listenPort = 0;   /* which of the LINK_TCP_PORTS it got */
 
+static int g_listenErr = 0;   /* errno of the last failed bind/listen (check log) */
 static int openListenSocket(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
@@ -3065,9 +3066,11 @@ static int openListenSocket(void)
     {
         addr.sin_port = htons(LINK_TCP_PORT + i);
         if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) break;
+        g_listenErr = errno;
     }
     if (i == LINK_TCP_PORTS || listen(fd, 1) != 0)
     {
+        if (i < LINK_TCP_PORTS) g_listenErr = 1000 + errno;   /* (listen failed) */
         close(fd);
         return -1;
     }
@@ -3196,7 +3199,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
                 g_listenFd = openListenSocket();
                 LightLock_Unlock(&g_acceptLock);
                 if (g_listenFd >= 0) wakeStamp(&g_wakeListenAt);
-                else playCheckLog("listen: no port free after the socket restart - again in 100 ms\n");
+                else playCheckLog("listen: no port free after the socket restart (error %d) - again in 100 ms\n", g_listenErr);
             }
         }
         if (slot == 0 && g_listenFd < 0 && g_running)
@@ -5489,6 +5492,20 @@ static void aptHookFunc(APT_HookType hook, void* param)
         /* closed: tell melonDS right away (it pauses), before the WiFi goes */
         g_lidClosed = true;
         svcSleepThread(60000000LL);
+        /* End the connections and the listening socket now, while the WiFi still works (the
+           reset goes out). Left to the restart after waking, the socket service held the
+           port for up to 8 s with two emulators connected ("no port free"), and they could
+           not get back in until then (12.12.). The threads make them anew as usual. */
+        __atomic_store_n(&g_netPause, true, __ATOMIC_SEQ_CST);
+        if (g_socUp && socDrain(500))
+        {
+            for (int i = 0; i < SERVER_SLOTS; i++) slotClose(i, -1);
+            LightLock_Lock(&g_acceptLock);
+            if (g_listenFd >= 0) close(g_listenFd);
+            g_listenFd = -1;
+            LightLock_Unlock(&g_acceptLock);
+        }
+        __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
     }
     else if (hook == APTHOOK_ONWAKEUP)
     {
@@ -7448,12 +7465,13 @@ int main(int argc, char** argv)
                            command in progress: up to 3 s); if one is not, no restart now -
                            closing the service under a thread inside it is far worse than a
                            restart put off */
-                        if (!socDrain(3000))
+                        if (!socDrain(400))
                         {
                             playCheckLog("wake: socket restart put off - a thread is still in the socket service\n");
                             __atomic_store_n(&g_netPause, false, __ATOMIC_SEQ_CST);
                             /* nothing restarted: not counted as one of the 3 (a few times at most) */
-                            if (++wakePutOffs <= 5) wakeTries--;
+                            /* (again in 0.3 s - a 3 s wait froze the menu: 12.12.) */
+                            if (++wakePutOffs <= 20) { wakeTries--; lastWakeTry = now - again + 300; }
                         }
                         else
                         {
