@@ -3190,6 +3190,30 @@ static int g_listenPort = 0;   /* which of the LINK_TCP_PORTS it got */
    - "1885" in the logs - is what libctru passes on from the socket service as it is: an
    error code of the service it has no errno for, or a Result of the request itself) */
 static int g_listenErr = 0;
+/* the PC last connected (network order; 0: none yet) and a request to make the listening
+   socket anew (main loop -> server thread 0) */
+static volatile u32 g_lastPeerIp = 0;
+static volatile bool g_relisten = false;
+
+/* After waking: one small datagram to the PC that was connected last (its discard port). The
+   3DS's network stack then looks up where that PC is right away - its answers to the PC's
+   knocks (TCP) need that, the PC's datagrams coming in do not. */
+static void primePeer(void)
+{
+    u32 ipn = g_lastPeerIp;
+    if (!ipn) return;
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (s < 0) return;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(9);
+    a.sin_addr.s_addr = ipn;
+    const u8 b = 0;
+    sendto(s, &b, 1, 0, (struct sockaddr*)&a, sizeof(a));
+    close(s);
+}
+
 static int openListenSocket(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
@@ -3363,6 +3387,21 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         LightLock_Unlock(&g_acceptLock);
         return false;   /* paused (restart, wake-up): again shortly */
     }
+    if (slot == 0 && g_relisten && gen == g_sockGen && g_listenFd >= 0)
+    {
+        /* Datagrams from a PC came after waking, but no connection: its knocks wait in the
+           listening socket's queue, half made - the 3DS's answers did not reach the PC yet, and
+           the queue stays full until they time out (10-20 s, 12.12.). A new listening socket
+           has an empty queue; the socket service itself stays. */
+        g_relisten = false;
+        g_socWhat[who] = "listening socket (anew)";
+        close(g_listenFd);
+        g_listenFd = openListenSocket();
+        reopenAt = osGetTime();
+        if (g_listenFd >= 0) failSince = 0;
+        else failSince = reopenAt;
+        primePeer();
+    }
     if (gen != g_sockGen)
     {
         gen = *genp = g_sockGen;
@@ -3373,7 +3412,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
             g_socWhat[who] = "listening socket";
             if (g_listenFd >= 0) close(g_listenFd);
             g_listenFd = openListenSocket();
-            if (g_listenFd >= 0) { wakeStamp(&g_wakeListenAt); failSince = 0; }
+            if (g_listenFd >= 0) { wakeStamp(&g_wakeListenAt); failSince = 0; if (g_wokeUp) primePeer(); }
             else
             {
                 failSince = now;
@@ -3400,6 +3439,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
             if (g_listenFd >= 0)
             {
                 wakeStamp(&g_wakeListenAt);
+                if (g_wokeUp) primePeer();
                 playCheckLog("listen: port %d free after %lu ms (error before: %d)\n", g_listenPort,
                              (unsigned long)(now - failSince), g_listenErr);
                 failSince = 0;
@@ -3444,6 +3484,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     GLOCK();
     snprintf(g_peerName, sizeof(g_peerName), "%s", inet_ntoa(peer.sin_addr));
     GUNLOCK();
+    g_lastPeerIp = peer.sin_addr.s_addr;
     int ci = -1;
     g_netHeard++;
     wakeStamp(&g_wakeTcpAt);
@@ -7369,6 +7410,7 @@ int main(int argc, char** argv)
     u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
     bool noIpWait = false; u64 ipSeenAt = 0, lastIpCheck = 0;   /* a restart that came before the IP address */
     bool serviceBroken = false;   /* listening fails with the address there: restart */
+    int relistens = 0; u64 lastRelisten = 0;   /* listening socket made anew after this wake */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
     /* this wake's timing (main thread's part; the rest in g_wake*At): WiFi back, the first
@@ -7931,6 +7973,7 @@ int main(int argc, char** argv)
             {
                 wakeSeen = g_wakeCount; wakeTries = 0; wakePutOffs = 0; wifiSince = 0; noIpWait = false;
                 serviceBroken = false;
+                relistens = 0; lastRelisten = 0; g_relisten = false;
                 wakeWifiAt = wakeRestartAt = wakeRestartMs = 0;
                 wakeReported = false;
             }
@@ -8011,6 +8054,25 @@ int main(int argc, char** argv)
                        internal list entries) came after 57 lid closings since the 3DS was started,
                        2 of them with restarts "because nothing came" - before with ~20 restarts
                        after ~16. */
+                    /* A PC knocks (its datagrams come) and the 3DS listens, but no connection for
+                       2.5 s: the listening socket anew - its queue of half-made knocks empty
+                       again (up to 6 times a wake, 2.5 s apart). Seen 12.12.: datagrams from
+                       +3.4 s, the connection only at +14..24 s - or right after the restart at
+                       20 s, which also made the listening socket anew. */
+                    if (wakeTries > 0 && g_socUp && g_listenFd >= 0 && !g_relisten && relistens < 6 &&
+                        g_wakeAt && g_wakeUdpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt)
+                    {
+                        u64 from = g_wakeUdpAt;
+                        if (g_wakeListenAt > from) from = g_wakeListenAt;
+                        if (lastRelisten > from) from = lastRelisten;
+                        if (now - from >= 2500)
+                        {
+                            relistens++;
+                            lastRelisten = now;
+                            playCheckLog("wake: datagrams from a PC but no connection for 2.5 s - listening socket anew (%d)\n", relistens);
+                            g_relisten = true;
+                        }
+                    }
                     bool tcpDead = g_wakeAt && g_wakeUdpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt &&
                                    now - g_wakeUdpAt >= 20000;
                     bool wanted = wakeTries == 0 || !g_socUp || serviceBroken || (tcpDead && wakeTries < 2);
