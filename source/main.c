@@ -7187,7 +7187,7 @@ int main(int argc, char** argv)
     int menuCursor = 0, menuTop = 0, linkCursor = 0, clockCursor = 0, timeCursor = 0;
     u64 lastStateRead = 0, lastBatteryRead = 0, lastWakeTry = 0, lastWakeCheck = 0, wifiSince = 0;
     u32 heardAtTry = 0;   /* g_netHeard at the last socket restart */
-    bool noIpWait = false; u64 ipSeenAt = 0, lastIpCheck = 0;   /* a restart that came before the IP address */
+    bool noIpWait = false; u64 ipSeenAt = 0, lastIpCheck = 0, noIpSince = 0;   /* a restart that came before the IP address */
     int wakeTries = 0, wakePutOffs = 0;
     u32 wakeSeen = 0;
     /* this wake's timing (main thread's part; the rest in g_wake*At): WiFi back, the first
@@ -7763,6 +7763,15 @@ int main(int argc, char** argv)
                             if (hip != 0 && hip != 0xFFFFFFFFu) { ip.s_addr = hip; ipSeenAt = now; }
                         }
                         if (ipSeenAt && g_listenFd >= 0) noIpWait = false;   /* fine */
+                        else if (!ipSeenAt && now - noIpSince >= 1000)
+                        {
+                            /* still no address after 1 s: this service never gets one (the log of
+                               12.12.: the good ones had it and listened within 0.2 s, the broken
+                               ones waited the full 8 s for the next restart) */
+                            noIpWait = false;
+                            playCheckLog("wake: no IP address 1 s after the restart - restart again\n");
+                            lastWakeTry = now - again;
+                        }
                         else if (ipSeenAt && now - ipSeenAt >= 500)
                         {
                             noIpWait = false;
@@ -7845,7 +7854,7 @@ int main(int argc, char** argv)
                                        tried every 50 ms meanwhile, a restart only 8 s on. */
                                     playCheckLog("wake: no IP address yet right after the restart\n");
                                     lastWakeTry = osGetTime() + 4000;   /* (+ the 4 s below: 8 s) */
-                                    noIpWait = true; ipSeenAt = 0; lastIpCheck = 0;
+                                    noIpWait = true; ipSeenAt = 0; lastIpCheck = 0; noIpSince = osGetTime();
                                 }
                                 g_sockGen++;   /* the threads make their sockets anew */
                                 heardAtTry = g_netHeard;
