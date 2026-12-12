@@ -1115,15 +1115,72 @@ static int g_mvdHeight = LINK_H264_HEIGHT;
    output as it was (the old picture in the old layout - with 3D the bottom screen appeared
    in the right eye for a moment). The PC sends a second key frame right after the first. */
 static bool g_mvdSkipOut = false;
+/* The decoder service (mvd:STD) takes one session at a time. Closing the session and opening a
+   new one right away (mvdstdExit + mvdstdInit) can find the service still "full" for a moment.
+   Measured on 13.12. (kernel memory snapshots): after such runs one of the kernel's port objects
+   of the decoder service stayed behind when mvd ended - it never comes free until the 3DS is
+   switched off. The kernel has 153 of them, 150 are in use right after switching on; when the
+   last one is gone, the next service that is set up stops the kernel (the crash at quitting).
+   So the session stays open from the first set up until quitting, and for a new picture size
+   the decoder is only stopped and started again on it (the same steps mvdstdExit/mvdstdInit
+   send, without closing the session and without a new work buffer). */
+static void playCheckLog(const char* fmt, ...);
+extern Handle mvdstdHandle;   /* (libctru's session to mvd:STD) */
+static Result mvdCmd(u32 header, u32 a1, u32 a2, u32 a3, u32 a4)
+{
+    u32* cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = header;
+    cmdbuf[1] = a1; cmdbuf[2] = a2; cmdbuf[3] = a3; cmdbuf[4] = a4;
+    Result r = svcSendSyncRequest(mvdstdHandle);
+    return R_FAILED(r) ? r : (Result)cmdbuf[1];
+}
+static Result mvdFrameRendering(s8 type)
+{
+    u32* cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(0x9, 1, 2);
+    cmdbuf[1] = type;
+    cmdbuf[2] = IPC_Desc_SharedHandles(1);
+    cmdbuf[3] = CUR_PROCESS_HANDLE;
+    Result r = svcSendSyncRequest(mvdstdHandle);
+    return R_FAILED(r) ? r : (Result)cmdbuf[1];
+}
+static u32 g_mvdRestarts = 0, g_mvdReopens = 0;
+static bool mvdRestartOnSession(Result* why)
+{
+    Result r = MVD_STATUS_BUSY;
+    for (int i = 0; i < 2000 && r == MVD_STATUS_BUSY; i++) r = mvdFrameRendering(1);
+    mvdCmd(IPC_MakeHeader(0x1C, 0, 0), 0, 0, 0, 0);   /* (as mvdstdExit, without Shutdown) */
+    mvdCmd(IPC_MakeHeader(0x19, 0, 0), 0, 0, 0, 0);
+    mvdCmd(IPC_MakeHeader(0x7, 0, 0), 0, 0, 0, 0);
+    r = mvdCmd(IPC_MakeHeader(0x5, 4, 0), 0, 0, 0, 0); /* (as mvdstdInit, without Initialize) */
+    if (r == MVD_STATUS_OK) r = mvdCmd(IPC_MakeHeader(0x18, 0, 0), 0, 0, 0, 0);
+    if (r == MVD_STATUS_OK) r = mvdCmd(IPC_MakeHeader(0x1B, 1, 0), 1, 0, 0, 0);
+    *why = r;
+    return r == MVD_STATUS_OK;
+}
+
 static bool mvdResize(int h)
 {
     if (!g_mvdReady || h == g_mvdHeight) return g_mvdReady;
-    mvdstdExit();
-    if (R_FAILED(mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565,
-                            MVD_DEFAULT_WORKBUF_SIZE, NULL)))
+    Result why = 0;
+    if (mvdRestartOnSession(&why))
     {
-        g_mvdReady = false;
-        return false;
+        g_mvdRestarts++;
+        playCheckLog("video: decoder restarted on its session for %d lines (%lu. time)\n", h, (unsigned long)g_mvdRestarts);
+    }
+    else
+    {
+        /* (only if the decoder did not take the restart: the old way, logged) */
+        playCheckLog("video: decoder restart on its session refused (%08lX) - session opened anew\n",
+                     (unsigned long)why);
+        g_mvdReopens++;
+        mvdstdExit();
+        if (R_FAILED(mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565,
+                                MVD_DEFAULT_WORKBUF_SIZE, NULL)))
+        {
+            g_mvdReady = false;
+            return false;
+        }
     }
     mvdstdGenerateDefaultConfig(&g_mvdConfig, LINK_H264_WIDTH, h, LINK_H264_WIDTH, h, NULL,
                                 (u32*)g_mvdOut, (u32*)g_mvdOut);
@@ -5774,6 +5831,7 @@ static s32 g_hBase[HANDLE_PROCS];
 static char g_hName[HANDLE_PROCS][9];
 static int g_hCount = -1;   /* -1: not noted yet */
 
+static void kobjLine(const char* when);
 static void handlesSurvey(const char* when)
 {
     static u32* buf = NULL;
@@ -5841,7 +5899,7 @@ static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 
         char w[24];
         snprintf(w, sizeof(w), "wake %lu", (unsigned long)wake);
         handlesSurvey(w);
-        if (wake % 10 == 0) { snprintf(g_kmemTag, sizeof(g_kmemTag), "wake %lu", (unsigned long)wake); g_kmemWant = 1; }
+        kobjLine(w);
     }
     {
         char o[200];
@@ -7307,7 +7365,54 @@ static void __attribute__((noinline)) kmemCopyKernel(KmemArgs* a)
 }
 
 
-static void kmemSnapshot(void)
+/* Counts of the two kernel object kinds that the snapshots showed running out (13.12.):
+   ports (153 in all on this firmware - the crash comes when none is left) and threads (300 in
+   all; the socket service keeps one ended thread per run). Read in kernel mode like the
+   snapshots, page by page through the MMU; the object kinds are told apart by their vtable
+   addresses, which belong to this kernel version - if they don't match, the counts are 0. */
+#define KOBJ_FIRST 0xFFF70000u
+#define KOBJ_PAGES 61u            /* 0xFFF70000..0xFFFAD000: the kernel's object memory */
+typedef struct { u32 ports, threads, ended, pages; } KobjCount;
+static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
+{
+    c->ports = c->threads = c->ended = c->pages = 0;
+    for (u32 p = 0; p < KOBJ_PAGES; p++)
+    {
+        u32 va = KOBJ_FIRST + p * 0x1000u, par;
+        __asm__ volatile("mcr p15, 0, %0, c7, c8, 0" : : "r"(va));
+        __asm__ volatile("mcr p15, 0, %0, c7, c5, 4" : : "r"(0));
+        __asm__ volatile("mrc p15, 0, %0, c7, c4, 0" : "=r"(par));
+        if (par & 1) continue;
+        u32 pa = par & 0xFFFFF000u;
+        if (!(pa >= 0x1FF80000u && pa < 0x20000000u)) continue;
+        c->pages++;
+        const volatile u32* w = (const volatile u32*)va;
+        for (u32 i = 0; i < 1024u; i++)
+        {
+            u32 x = w[i];
+            if (x == 0xFFF2E664u) c->ports++;
+            else if (x == 0xFFF2E7FCu && i + 31u < 1024u && w[i + 11] == 0xFFF2E868u)
+            {
+                c->threads++;
+                if (((const volatile u8*)&w[i])[0x7D]) c->ended++;
+            }
+        }
+    }
+}
+static void kobjLine(const char* when)
+{
+    static KobjCount c;
+    svcCustomBackdoorLuma((void*)kobjCountKernel, &c);
+    if (!c.ports && !c.threads)
+    {
+        playCheckLog("kernel objects %s: not counted (other kernel version, %lu pages)\n", when, (unsigned long)c.pages);
+        return;
+    }
+    playCheckLog("kernel objects %s: ports %lu of 153, threads %lu of 300 (%lu of them ended)\n", when,
+                 (unsigned long)c.ports, (unsigned long)c.threads, (unsigned long)c.ended);
+}
+
+static void __attribute__((unused)) kmemSnapshot(void)
 {
     static u32* buf = NULL;
     static u32 pa[KMEM_PAGES];
@@ -7579,8 +7684,7 @@ int main(int argc, char** argv)
                 playCheckLog("start: 3DS on for %lu min (without sleep); %s\n",
                              (unsigned long)(svcGetSystemTick() / SYSCLOCK_ARM11 / 60), o);
                 handlesSurvey("at the start");
-                snprintf(g_kmemTag, sizeof(g_kmemTag), "start");
-                g_kmemWant = 1;
+                kobjLine("at the start");
             }
         }
         InputState in;
