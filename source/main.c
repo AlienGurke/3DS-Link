@@ -595,14 +595,18 @@ static volatile u32 g_slotGen[SERVER_SLOTS];
    A short pause (a restart put off, the drain before sleeping) is waited out instead of
    ending the connection; false once the connection is gone (the main thread closed it, the
    service restarted, the app ends). */
+/* (each server thread) its own slot: a connection is known by its slot, not by searching the
+   socket number - a number closed by the main thread (before sleeping) can come back for
+   another slot's new connection, and this thread would then have used that one */
+static __thread int t_connSlot = -1;
 static bool connEnter(int fd, const char* what)
 {
+    const int slot = t_connSlot;
     for (;;)
     {
-        int slot = -1;
-        for (int i = 0; i < SERVER_SLOTS; i++)
-            if (g_slotFd[i] == fd) slot = i;
-        if (!g_running || fd < 0 || slot < 0 || g_slotGen[slot] != g_sockGen) return false;
+        if (!g_running || fd < 0 || slot < 0 || slot >= SERVER_SLOTS || g_slotFd[slot] != fd ||
+            g_slotGen[slot] != g_sockGen)
+            return false;
         if (socEnter(SOCW_SERVER0 + slot, what))
         {
             /* (under the pass nobody closes it: the main thread only does while none is out) */
@@ -616,10 +620,9 @@ static bool connEnter(int fd, const char* what)
 }
 static void connLeave(int fd)
 {
-    int slot = -1;
-    for (int i = 0; i < SERVER_SLOTS; i++)
-        if (g_slotFd[i] == fd) slot = i;
-    socLeave(slot >= 0 ? SOCW_SERVER0 + slot : -1);
+    (void)fd;
+    const int slot = t_connSlot;
+    socLeave(slot >= 0 && slot < SERVER_SLOTS ? SOCW_SERVER0 + slot : -1);
 }
 
 static bool sendAll(int fd, const void* buf, size_t len)
@@ -1009,14 +1012,17 @@ static volatile u32 g_rotEpoch[ROT_SLOTS];
 /* H.264: a key frame is asked for (LINK_INPUT_NEEDKEY) until one of this session is decoded
    - a picture that does not change goes out only once, and one decoded just before the
    session changed here is not shown */
-static volatile bool g_vidKeyWanted = false;
+/* (the session of the last key frame decoded - not a flag cleared by the decoder: a session
+   started between reading g_vidEpoch and clearing the flag lost its request, and a picture
+   that does not change then never came) */
+static volatile u32 g_vidKeyEpoch = 1;
+#define VID_KEY_WANTED() (g_vidKeyEpoch != g_vidEpoch)
 /* main loop: the session whose pictures it shows, and whether one of it is on the screen */
 static u32 g_picEpoch = 0;
 static bool g_picValid = false;
 static void videoNewEpoch(void)
 {
-    __sync_fetch_and_add(&g_vidEpoch, 1);
-    g_vidKeyWanted = true;
+    __sync_fetch_and_add(&g_vidEpoch, 1);   /* (a key frame is wanted until one of it: VID_KEY_WANTED) */
 }
 static volatile u64 g_rotMade[ROT_SLOTS];  /* when it was decoded */
 static volatile u32 g_rotSrc[ROT_SLOTS];   /* the PC's time of it (0 = unknown) */
@@ -2311,6 +2317,15 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         }
         GLOCK();
         const bool wasPending = g_launchPending;
+        /* the game picked here runs (or did not start): what comes from now on is its
+           picture - until here it was the game before, still running in the emulator. The new
+           session first, then the wait ends: the main loop, seeing it ended, sees the new
+           session too (else the old game's picture for a moment) */
+        if (wasPending && ((flags & LINK_SESSION_LAUNCH_DONE) || name[0]))
+        {
+            videoNewEpoch();
+            __sync_synchronize();
+        }
         if (flags & LINK_SESSION_LAUNCH_DONE) g_launchPending = false;
         if (name[0])
         {
@@ -2333,9 +2348,6 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             videoNewEpoch();       /* (neither when the next game starts) */
         }
         GUNLOCK();
-        /* the game picked here runs (or did not start): what comes from now on is its
-           picture - until here it was the game before, still running in the emulator */
-        if (wasPending && !g_launchPending) videoNewEpoch();
         return sendResponse(fd, h, LINK_OK, NULL, 0);
     }
 
@@ -3526,6 +3538,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
 static void serverThread(void* arg)
 {
     const int slot = (int)(intptr_t)arg;
+    t_connSlot = slot;
     u8* payload = slot == 0 ? g_payload : (u8*)malloc(LINK_MAX_PAYLOAD + LINK_MAX_PATH + 64);
     if (!payload) return;
     u32 gen = g_sockGen;
@@ -4205,7 +4218,7 @@ static bool h264Decode(u32 size)
                             g_rotBottomOf[slot] = (u8)slot;
                         }
                         g_rotEpoch[slot] = epoch;
-                        if (g_h264Key) g_vidKeyWanted = false;
+                        if (g_h264Key) g_vidKeyEpoch = epoch;
                         g_topHas[slot] = top;
                         g_topStereo[slot] = stereo;
                         g_rotMade[slot] = now;
@@ -5405,7 +5418,7 @@ static void inputThread(void* arg)
             LightLock_Unlock(&g_ackLock);
             /* a frame could not be rebuilt: ask for a key frame right away (a changed flag
                goes out at once) instead of letting the PC work it out from the receipts */
-            if (g_rotMode && (g_h264Broken || g_vidKeyWanted) && g_tcpConnected) p.flags |= LINK_INPUT_NEEDKEY;
+            if (g_rotMode && (g_h264Broken || VID_KEY_WANTED()) && g_tcpConnected) p.flags |= LINK_INPUT_NEEDKEY;
 
             /* Only send what is new: a change of the input goes out at once (and
                twice more, in case one gets lost on the WiFi); receipts for the
@@ -7488,11 +7501,15 @@ int main(int argc, char** argv)
 
         /* nothing of this video session on the screen yet: the 3DS Link screen (not the slot
            of the session before) */
-        if (!g_picValid) haveVideo = false;
         /* a game picked here and the emulator has not said it runs yet: what comes is the
            picture of the game before (it still runs there until the new one starts) - the
-           text "Starting game - waiting ..." (at most 30 s, should the answer never come) */
-        if (g_launchPending && osGetTime() - g_launchAt < 30000) haveVideo = false;
+           text "Starting game - waiting ..." (at most 30 s, should the answer never come).
+           (Read before the session below: the server thread starts the new session before it
+           ends the wait - a session started since the ring was looked at shows nothing more
+           of the old one) */
+        const bool launchWait = g_launchPending && osGetTime() - g_launchAt < 30000;
+        __sync_synchronize();
+        if (!g_picValid || g_picEpoch != g_vidEpoch || launchWait) haveVideo = false;
 
         /* redraw when something changed; both buffers need it (double buffering) */
         static bool lastSizeShow = false;
