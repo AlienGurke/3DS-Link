@@ -7749,7 +7749,7 @@ int main(int argc, char** argv)
                        without a greeting once more. */
                     bool heard = wakeTries > 0 && g_netHeard != heardAtTry;
                     u32 again = heard ? 20000 : 4000;
-                    if (now - wifiSince >= 300 && (wakeTries == 0 || now - lastWakeTry >= again) &&
+                    if (now - wifiSince >= 300 && (wakeTries == 0 || (s64)(now - lastWakeTry) >= (s64)again) &&
                         (wakeTries < 3 || (!g_socUp && wakeTries < 40)))
                     {
                         lastWakeTry = now;
@@ -7815,15 +7815,15 @@ int main(int argc, char** argv)
                                 if (newIp != 0 && newIp != 0xFFFFFFFFu) ip.s_addr = newIp;
                                 else
                                 {
-                                    /* No IP address yet: this socket service came up before the
-                                       network - its listening socket fails (error 1885) and
-                                       stays broken until the next restart; that came only 4 s
-                                       later, often twice: ~9 s until connected (12.12.). Again
-                                       in 0.5 s instead, not counted as one of the 3 tries. */
-                                    static u32 noIpTries = 0, noIpWake = 0;
-                                    if (noIpWake != g_wakeCount) { noIpWake = g_wakeCount; noIpTries = 0; }
+                                    /* No IP address yet: the listening socket fails (error 1885) until
+                                       the address comes - mostly a moment later, on this same
+                                       service. Restarting it again every 0.5 s (tried 12.12.) made
+                                       ~65 restarts in one session, and the 3DS crashed when the app
+                                       ended (the same crash in the service manager as the session
+                                       pile-up before): no quick restart - the listening socket is
+                                       tried every 50 ms meanwhile, a restart only 8 s on. */
                                     playCheckLog("wake: no IP address yet right after the restart\n");
-                                    if (++noIpTries <= 12) { wakeTries--; lastWakeTry = osGetTime() - again + 500; }
+                                    lastWakeTry = osGetTime() + 4000;   /* (+ the 4 s below: 8 s) */
                                 }
                                 g_sockGen++;   /* the threads make their sockets anew */
                                 heardAtTry = g_netHeard;
