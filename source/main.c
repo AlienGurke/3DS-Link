@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "LinkProto.h"
@@ -6223,9 +6224,29 @@ static void checkLogFlush(void)
     g_checkLen = 0;
     LightLock_Unlock(&g_checkLock);
     if (!n && !fresh) return;
-    FILE* f = fopen("sdmc:/3ds/3DS-Link/activity-check.txt", fresh ? "w" : "a");
-    fresh = false;
+    /* One file for all runs (appended, each start with a line naming its time - one file to
+       send instead of one per run, 12.12.); past 1 MB it starts over, the old one kept once as
+       activity-check-old.txt */
+    if (fresh)
+    {
+        struct stat st;
+        if (stat("sdmc:/3ds/3DS-Link/activity-check.txt", &st) == 0 && st.st_size > 1024 * 1024)
+        {
+            remove("sdmc:/3ds/3DS-Link/activity-check-old.txt");
+            rename("sdmc:/3ds/3DS-Link/activity-check.txt", "sdmc:/3ds/3DS-Link/activity-check-old.txt");
+        }
+    }
+    FILE* f = fopen("sdmc:/3ds/3DS-Link/activity-check.txt", "a");
     if (!f) return;
+    if (fresh)
+    {
+        time_t t = time(NULL);
+        struct tm* tm = gmtime(&t);   /* (the 3DS clock: local time, no time zone) */
+        if (tm)
+            fprintf(f, "\n===== 3DS Link started %04d-%02d-%02d %02d:%02d:%02d =====\n", tm->tm_year + 1900,
+                    tm->tm_mon + 1, tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec);
+    }
+    fresh = false;
     fwrite(out, 1, n, f);
     fclose(f);
 }
@@ -7626,6 +7647,15 @@ int main(int argc, char** argv)
             bool active = g_topWant && !covered && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
             bool refresh = g_topRefresh;
             g_topRefresh = false;
+            if (refresh && !active && !g_topActive)
+            {
+                /* Back from the HOME Menu (or sleep) with the text on top: the screen kept it
+                   (the app's own memory) - only all of it written again. consoleInit here
+                   cleared the shown screen while it was being sent to the display: a black
+                   wedge on its left for one frame (12.12.). */
+                memset(g_conCache, 0, sizeof(g_conCache));
+                refresh = false;
+            }
             if (active != g_topActive || (refresh && !active))
             {
                 if (active)
