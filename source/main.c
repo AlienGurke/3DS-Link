@@ -87,6 +87,10 @@ static void svcCloseAll(void)
     SVC_END();
 }
 static volatile bool g_suspended = false;   /* in the HOME Menu or asleep: background work waits */
+/* HOME Menu visits: when the app went there and came back (osGetTime) - the HOME press that
+   brings it back is not taken as a new one, and the time there is not played time */
+static volatile u64 g_homeAt = 0, g_homeBackAt = 0;
+static volatile bool g_homeNote = false;   /* a visit for the Activity Log thread to note */
 static u64 g_appStart = 0;   /* when the app started (osGetTime) */
 static volatile bool g_arcHurry = false;    /* the app ends: no waiting, no system data */
 static volatile int g_lockWaitLine = 0, g_lockWaitHeldAt = 0;
@@ -5701,6 +5705,8 @@ static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 
 
 /* going to the HOME menu (or closing): both screens on, the main loop
    switches them off again afterwards if the settings say so */
+static Thread g_playThread;      /* (the Activity Log thread, below) */
+static LightEvent g_playEvent;
 static void aptHookFunc(APT_HookType hook, void* param)
 {
     (void)param;
@@ -5709,13 +5715,25 @@ static void aptHookFunc(APT_HookType hook, void* param)
         g_suspended = true;   /* the HOME Menu has the system now: background work waits */
         setTopBacklight(true);
         setBottomBacklight(true);
-        if (hook == APTHOOK_ONSUSPEND) svcCloseAll();   /* its sessions free for the HOME Menu */
+        if (hook == APTHOOK_ONSUSPEND)
+        {
+            g_homeAt = osGetTime();
+            svcCloseAll();   /* its sessions free for the HOME Menu */
+        }
     }
     else if (hook == APTHOOK_ONRESTORE)
     {
+        /* Back from the HOME Menu - by "Resume" or by pressing HOME there. That HOME press came
+           to the app too, and with HOME let through to the system (the 3DS Link menu was open
+           when it left) it went straight back to the HOME Menu: HOME seemed not to bring the
+           app back (12.12.). For a moment no HOME press counts. */
+        aptSetHomeAllowed(false);
+        g_homeBackAt = osGetTime();
+        if (g_homeAt) g_homeNote = true;
         g_topRefresh = true;
         svcOpenAll();
         g_suspended = false;
+        if (g_homeNote && g_playThread) LightEvent_Signal(&g_playEvent);
     }
     else if (hook == APTHOOK_ONSLEEP)
     {
@@ -6183,10 +6201,12 @@ static void checkLogFlush(void)
 }
 
 /* one entry, read back: is the newest entry this one, at this minute? *landed: did the log grow */
+static u64 g_noteAt = 0;   /* (osGetTime) set: the notes are for that moment, not for now */
 static bool playNote(u32 type, u64 tid, bool* landed)
 {
-    u32 want = nowMinutes2000();
-    Result r = playNotify(type, tid, osGetTime() - 3155673600000ULL);
+    u64 at = g_noteAt ? g_noteAt : osGetTime();
+    u32 want = (u32)((at - 3155673600000ULL) / 60000);
+    Result r = playNotify(type, tid, at - 3155673600000ULL);
     playCheckLog("note type %lu tid %016llX at minute %lu: result %08lX\n", (unsigned long)type,
                  (unsigned long long)tid, (unsigned long)want, (unsigned long)r);
     if (landed) *landed = R_SUCCEEDED(r);
@@ -6255,6 +6275,23 @@ static void playLogThread(void* arg)
     {
         LightEvent_Wait(&g_playEvent);
         if (g_playQuit) return;
+        if (g_homeNote)
+        {
+            /* Back from the HOME Menu: as on the 3DS, the game was paused meanwhile - noted
+               with the times it went and came back (only if they fall in different minutes:
+               the Activity Log counts minutes, and each note is the system writing its log) */
+            g_homeNote = false;
+            u64 at = g_homeAt, back = g_homeBackAt;
+            g_homeAt = 0;
+            if (g_playLog && g_playLogOpen && back > at && back / 60000 != at / 60000)
+            {
+                g_noteAt = at;
+                playNote(PLAY_LEAVE, g_playLogOpen, NULL);
+                g_noteAt = back;
+                playNote(PLAY_JUMP_TO, g_playLogOpen, NULL);
+                g_noteAt = 0;
+            }
+        }
         if (g_cfgDirty) { g_cfgDirty = false; saveConfigNow(); }
         saveFavsPending();
         if (g_playWant == g_playLogOpen) continue;
@@ -7687,7 +7724,10 @@ int main(int argc, char** argv)
         bool askActive = g_askActive;
         int localAsk = askActive ? LA_NONE : g_localAsk;
         STAGE("menus");
-        if (aptCheckHomePressRejected())
+        bool homeRejected = aptCheckHomePressRejected();
+        if (homeRejected && g_homeBackAt && osGetTime() - g_homeBackAt < 800)
+            playCheckLog("home: HOME press right after coming back from the HOME Menu - not taken\n");
+        else if (homeRejected)
         {
             /* HOME outside the menu: the 3DS Link menu (in it HOME goes to the system) */
             g_menuToggle = true;
@@ -8742,8 +8782,9 @@ int main(int argc, char** argv)
            aptCheckHomePressRejected). The jump itself was done by the app before - the HOME
            Menu crashed after it (always at the same place) */
         {
-            bool homeToSystem = g_linkMenuOpen || g_clockOpen || g_timeOpen || g_bakOpen ||
-                                g_askActive || g_localAsk != LA_NONE;
+            bool homeToSystem = (g_linkMenuOpen || g_clockOpen || g_timeOpen || g_bakOpen ||
+                                 g_askActive || g_localAsk != LA_NONE) &&
+                                !(g_homeBackAt && osGetTime() - g_homeBackAt < 800);
             if (homeToSystem != aptIsHomeAllowed()) aptSetHomeAllowed(homeToSystem);
         }
         STAGE("swap, vblank");
@@ -8788,7 +8829,15 @@ int main(int argc, char** argv)
     exitStep(g_cfgDirty ? "settings still to write" : "settings written");
     playLogStopThread();
     exitStep("play log thread ended");
+    if (g_playLogOpen && g_homeAt && g_homeAt > g_homeBackAt)
+    {
+        /* closed in the HOME Menu: the game ended when the app went there (as on the 3DS) -
+           and the services, let go for the HOME Menu, are needed for that note */
+        svcOpenAll();
+        g_noteAt = g_homeAt;
+    }
     if (g_playLogOpen) playLogTick(false, 0);   /* the game counts as ended with the app */
+    g_noteAt = 0;
     {
         /* and the system done writing its log before the app is gone: a question to the same
            service waits for that (twice the 3DS crashed right after quitting, each time while
