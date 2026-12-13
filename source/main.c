@@ -3496,7 +3496,11 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
             else
             {
                 failSince = now;
-                playCheckLog("listen: no port free after the socket restart (error %d) - again in 50 ms\n", g_listenErr);
+                u32 hip = (u32)gethostid();
+                if (hip == 0 || hip == 0xFFFFFFFFu)
+                    playCheckLog("listen: no IP address yet - again in 50 ms\n");
+                else
+                    playCheckLog("listen: no port free after the socket restart (error %d) - again in 50 ms\n", g_listenErr);
             }
         }
     }
@@ -3520,8 +3524,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
             {
                 wakeStamp(&g_wakeListenAt);
                 if (g_wokeUp) primePeer();
-                playCheckLog("listen: port %d free after %lu ms (error before: %d)\n", g_listenPort,
-                             (unsigned long)(now - failSince), g_listenErr);
+                playCheckLog("listen: ready on port %d after %lu ms\n", g_listenPort, (unsigned long)(now - failSince));
                 failSince = 0;
             }
         }
@@ -5837,6 +5840,18 @@ static void objectsLine(char* buf, size_t size)
    manager made a port - something holds more and more kernel objects. A process whose handle
    count climbs with the lid closings is the one. The first call notes the counts; later calls
    name only the processes whose count changed since then. */
+/* The diagnosis below uses Luma3DS's own system calls (0xB3, 0x80). Without Luma they do
+   not exist and would end the app - so first asked whether Luma runs (its version info). */
+static bool lumaRuns(void)
+{
+    static int known = -1;
+    if (known < 0)
+    {
+        s64 v = 0;
+        known = R_SUCCEEDED(svcGetSystemInfo(&v, 0x10000, 0)) ? 1 : 0;
+    }
+    return known == 1;
+}
 static Result svcControlProcessLuma(Handle process, u32 op, u32 a, u32 b)
 {
     register u32 r0 __asm__("r0") = process;
@@ -5859,6 +5874,7 @@ static void kobjLine(const char* when);
 static void kobjStartStep(int step);
 static void handlesSurvey(const char* when)
 {
+    if (!lumaRuns()) return;
     static u32* buf = NULL;
     if (!buf) buf = (u32*)malloc(32768 * sizeof(u32));   /* (a table holds at most 32767) */
     if (!buf) return;
@@ -7484,6 +7500,7 @@ static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
 static u32 g_startThr[3][2];
 static void kobjStartStep(int step)
 {
+    if (!lumaRuns()) return;
     static KobjCount c;
     c.live = 1;
     svcCustomBackdoorLuma((void*)kobjCountKernel, &c);
@@ -7497,6 +7514,7 @@ static void kobjStartStep(int step)
 }
 static void kobjLine(const char* when)
 {
+    if (!lumaRuns()) return;
     static KobjCount c;
     static bool startShown = false;
     if (!startShown)
@@ -7532,6 +7550,7 @@ static void kobjLine(const char* when)
 
 static void __attribute__((unused)) kmemSnapshot(void)
 {
+    if (!lumaRuns()) return;
     static u32* buf = NULL;
     static u32 pa[KMEM_PAGES];
     if (!buf) buf = (u32*)malloc(KMEM_PAGES * 0x1000u);
