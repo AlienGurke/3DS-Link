@@ -937,6 +937,17 @@ static u64 g_playLogOpen = 0;             /* the game noted as started, not yet 
 static volatile u32 g_sockGen = 0;               /* bumped after waking up: sockets are made anew */
 static volatile bool g_netPause = false;
 static volatile bool g_socUp = false;   /* the socket service is started (set by the main thread only) */         /* the socket service is being restarted: hands off */
+/* Lid closed while playing: both emulators lose their connection at once. Before, the one
+   that dropped first handed "active" to the other (still counted as connected for a moment),
+   and after waking whichever greeted first stayed active - with two emulators open one came
+   back in the other emulator, its game list open and the old picture still there. Now the
+   emulator active at closing stays the one, and it is taken back as soon as it greets again;
+   the menus are as they were at closing. Only if it does not come back within 60 s after
+   waking does the other one take over, as before. */
+static volatile bool g_sleepKeep = false;
+static volatile u32 g_sleepClient = 0;
+static volatile bool g_sleepMenuOpen = false, g_sleepLinkMenu = false;
+static volatile bool g_sleepRestore = false;   /* it greeted again: the menus as at closing */
 static volatile bool g_wokeUp = false;           /* woke up, not yet connected to melonDS again */
 static volatile u32 g_netHeard = 0;   /* counts up when a PC got through (a connection taken, a datagram) */
 static volatile u32 g_connectGen = 0;            /* counts every connection an emulator made */
@@ -2012,7 +2023,13 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             g_playingTid[*ci] = 0;   /* told anew by this connection */
             /* it becomes the active one if that one is not connected (or it is it anyway),
                or if a game picked for it waits */
-            if (client == g_client || !g_connected[CI(g_client)] || (g_haveEvent & (1u << *ci)))
+            bool backFromSleep = g_sleepKeep && client == g_sleepClient;
+            if (backFromSleep)
+            {
+                g_sleepKeep = false;
+                g_sleepRestore = true;
+            }
+            if (client == g_client || backFromSleep || !g_connected[CI(g_client)] || (g_haveEvent & (1u << *ci)))
             {
                 if (client == g_client)
                 {
@@ -3634,7 +3651,8 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
                 g_tcpConnected = false;
                 setStatusText("");
                 /* the other one is there: it becomes the active one */
-                if (g_connected[1 - ci]) switchActive(CLIENT_OF(1 - ci));
+                if (g_connected[1 - ci] && !(g_sleepKeep && CLIENT_OF(ci) == g_sleepClient))
+                    switchActive(CLIENT_OF(1 - ci));
             }
         }
     }
@@ -5968,6 +5986,17 @@ static void aptHookFunc(APT_HookType hook, void* param)
         g_suspended = true;
         SVC_END();
         g_svcClosing = false;
+        /* the emulator in front and the menus now: kept through the sleep (see g_sleepKeep) */
+        if (g_connected[CI(g_client)] || g_sleepKeep)
+        {
+            if (!g_sleepKeep)
+            {
+                g_sleepClient = g_client;
+                g_sleepMenuOpen = g_menuOpen;
+                g_sleepLinkMenu = g_linkMenuOpen;
+            }
+            g_sleepKeep = true;
+        }
         /* closed: tell melonDS right away (it pauses), before the WiFi goes */
         g_lidClosed = true;
         svcSleepThread(60000000LL);
@@ -7791,6 +7820,32 @@ int main(int argc, char** argv)
                 menuCursor = tabCursor[g_tab]; menuTop = tabTop[g_tab];
             }
             if (!g_gameStarted && !g_linkMenuOpen) g_menuOpen = true;
+        }
+        if (g_sleepRestore && g_client == g_sleepClient)
+        {
+            /* back after the lid was closed: where it was - in the game if it was in the game */
+            g_sleepRestore = false;
+            if (g_gameStarted)
+            {
+                g_menuOpen = g_sleepMenuOpen;
+                g_linkMenuOpen = g_sleepLinkMenu;
+            }
+            playCheckLog("wake: %s active again, %s\n", g_client == LINK_CLIENT_AZAHAR ? "Azahar" : "melonDS",
+                         !g_gameStarted ? "no game running" : g_menuOpen ? "game list as before" :
+                         g_linkMenuOpen ? "3DS Link menu as before" : "in the game");
+            redrawBoth = 2;
+        }
+        else if (g_sleepRestore) g_sleepRestore = false;
+        if (g_sleepKeep && g_wakeAt && !g_lidClosed && !g_suspended && osGetTime() - g_wakeAt > 60000)
+        {
+            /* it did not come back: the other one, if it is there */
+            g_sleepKeep = false;
+            if (!g_connected[CI(g_client)] && g_connected[1 - CI(g_client)])
+            {
+                playCheckLog("wake: %s not back within 60 s - the other emulator takes over\n",
+                             g_client == LINK_CLIENT_AZAHAR ? "Azahar" : "melonDS");
+                switchActive(CLIENT_OF(1 - CI(g_client)));
+            }
         }
         bool native = NATIVE();
 
