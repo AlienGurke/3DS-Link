@@ -48,7 +48,9 @@ X markiert als Favorit, Y lädt neu.
 - DS: alle `.nds` aus `/roms/nds` auf der SD-Karte (änderbar mit `romdir=` in
   `sd:/3ds/3DS-Link.cfg`). „PC“ heißt: die ROM liegt schon am PC. melonDS kopiert sie beim
   ersten Start vom 3DS.
-- 3DS: die Spiele aus Azahars Spieleliste. „3DS“ heißt: auch auf diesem 3DS installiert.
+- 3DS: die auf diesem 3DS installierten Spiele und die aus Azahars Spieleliste. „PC“ heißt: in
+  Azahars Spieleliste, also startbar; grau: nur auf diesem 3DS.
+- Favoriten stehen oben; bei den Favoriten und beim Rest jeweils zuerst, was am PC ist.
 - Das laufende Spiel auswählen führt nur zurück ins Spiel – es wird nie neu gestartet.
 
 **Zuklappen:** Das Spiel pausiert (Einstellung am PC). Nach dem Aufklappen verbindet sich der

@@ -206,6 +206,7 @@ enum StrId
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
     S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
+    S_ONLY_3DS,
     S_COUNT
 };
 
@@ -234,7 +235,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Battery/WiFi at the top", "Battery", "WiFi",
         "DS - melonDS", "3DS - Azahar", "No games in Azahar's game list.",
         "To start a DS game: connect melonDS", "To start a 3DS game: connect Azahar",
-        "3DS = also installed on this 3DS",
+        "PC = in Azahar   grey = only on this 3DS",
         "Picture glitches", "allow (smoother)", "never (pauses briefly)",
         "Picture timing", "even (default)", "fast",
         "Clock", "Time jump: none (real time)", "Time jump: %s", "%+d day", "%+d days",
@@ -256,6 +257,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
+        "Only on this 3DS - not in Azahar's game list",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -282,7 +284,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Akku/WLAN oben anzeigen", "Akku", "WLAN",
         "DS - melonDS", "3DS - Azahar", "Keine Spiele in Azahars Spieleliste.",
         "Für DS-Spiele: melonDS verbinden", "Für 3DS-Spiele: Azahar verbinden",
-        "3DS = auch auf diesem 3DS installiert",
+        "PC = in Azahar   grau = nur auf diesem 3DS",
         "Bildfehler", "erlauben (flüssiger)", "nie (hält kurz an)",
         "Bild-Takt", "gleichmäßig (Standard)", "schnell",
         "Uhrzeit", "Zeitsprung: keiner (echte Zeit)", "Zeitsprung: %s", "%+d Tag", "%+d Tage",
@@ -304,6 +306,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
+        "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -336,6 +339,7 @@ static const char* const g_strKeys[] = {
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
     "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
+    "only_3ds",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -1266,7 +1270,18 @@ static volatile u32 g_onPcVersion = 0;   /* changes whenever the set changes */
 /* 3DS games: Azahar's game list (LINK_CMD_LIBRARY). The server thread only hands the
    text over (g_libPending); the main loop parses, marks and sorts it. */
 #define MAX_LIB 512
-typedef struct { const char* path; const char* name; u64 tid; bool on3ds; } LibGame;
+/* the 3DS tab: Azahar's game list and the games installed on this 3DS, in one list - like
+   the DS tab, "PC" marks what the PC has (here: what is in Azahar's game list). A game only
+   on this 3DS has no path: it cannot be started in Azahar (13.12.) */
+typedef struct { const char* path; const char* name; u64 tid; bool on3ds; bool onPc; } LibGame;
+#define MAX_INSTGAMES 384
+typedef struct { u64 tid; u8 media; char name[96]; } InstGame;
+static InstGame g_instGames[MAX_INSTGAMES];   /* games installed here, with their names (g_lock) */
+static int g_instGameCount = 0;
+static volatile bool g_instWanted = true;
+static LightLock g_instLock;   /* one reading of the installed titles at a time (state and server threads) */   /* the state thread reads the installed titles (at the start, Y) */
+static LibGame g_libAz[MAX_LIB];   /* Azahar's list as it came (main thread) */
+static int g_libAzCount = 0;
 static char* g_libPending = NULL;    /* new list from Azahar (g_lock) */
 static char* g_libBuf = NULL;        /* the text g_lib points into (main thread) */
 static LibGame g_lib[MAX_LIB];
@@ -1362,19 +1377,30 @@ static void toggleFav(const char* name)
     saveFavs();
 }
 
-/* favourites first, then alphabetical */
-static int cmpNoCase(const void* a, const void* b)
+/* favourites first, and within favourites and the rest: what is on the PC already first,
+   then alphabetical (13.12., the same as the 3DS tab) */
+typedef struct { char* name; bool fav, pc; } GameSort;
+static int cmpGameSort(const void* a, const void* b)
 {
-    const char* x = *(char* const*)a;
-    const char* y = *(char* const*)b;
-    bool fx = isFav(x), fy = isFav(y);
-    if (fx != fy) return fx ? -1 : 1;
-    return strcasecmp(x, y);
+    const GameSort* x = (const GameSort*)a;
+    const GameSort* y = (const GameSort*)b;
+    if (x->fav != y->fav) return x->fav ? -1 : 1;
+    if (x->pc != y->pc) return x->pc ? -1 : 1;
+    return strcasecmp(x->name, y->name);
 }
-
+static bool isOnPcLocked(const char* name);
 static void sortGames(void)
 {
-    qsort(g_games, g_gameCount, sizeof(char*), cmpNoCase);
+    if (g_gameCount <= 0) return;
+    GameSort* t = (GameSort*)malloc(sizeof(GameSort) * (size_t)g_gameCount);
+    if (!t) return;
+    for (int i = 0; i < g_gameCount; i++) { t[i].name = g_games[i]; t[i].fav = isFav(g_games[i]); }
+    GLOCK();
+    for (int i = 0; i < g_gameCount; i++) t[i].pc = isOnPcLocked(t[i].name);
+    GUNLOCK();
+    qsort(t, (size_t)g_gameCount, sizeof(GameSort), cmpGameSort);
+    for (int i = 0; i < g_gameCount; i++) g_games[i] = t[i].name;
+    free(t);
 }
 
 static int findGame(const char* name)
@@ -1473,13 +1499,27 @@ static bool libIsFav(const LibGame* g)
     return isFav(k);
 }
 
+/* favourites first, and within favourites and the rest: what the PC has first (13.12.) */
 static int cmpLib(const void* a, const void* b)
 {
     const LibGame* x = (const LibGame*)a;
     const LibGame* y = (const LibGame*)b;
     bool fx = libIsFav(x), fy = libIsFav(y);
     if (fx != fy) return fx ? -1 : 1;
+    if (x->onPc != y->onPc) return x->onPc ? -1 : 1;
     return strcasecmp(x->name, y->name);
+}
+
+/* found again after the list changed: by the same key as the favourites (title id) */
+static int findLibKey(const char* key)
+{
+    char k[220];
+    for (int i = 0; i < g_libCount; i++)
+    {
+        libFavKey(&g_lib[i], k, sizeof(k));
+        if (strcmp(k, key) == 0) return i;
+    }
+    return -1;
 }
 
 static int findLib(const char* path)
@@ -1497,11 +1537,60 @@ static u64 g_instIds[1024];
 static int g_instCount = -1;   /* -1: not known (yet) */
 static volatile u32 g_instGen = 0;   /* counts the answers: the main loop marks the list anew */
 
+/* a game (not a system title, not homebrew): applications with a unique id below the
+   homebrew range; mods with an own title id (3DS-Retitle: 0E......) count as games */
+static bool isGameTitle(u64 tid)
+{
+    if ((u32)(tid >> 32) != 0x00040000u) return false;
+    u32 unique = ((u32)tid >> 8) & 0xFFFFFu;
+    return unique < 0xF0000u;
+}
+
+/* the name of an installed title from its icon data (SMDH in the ExeFS), in the app's
+   language (English if empty). The title's content archive gives the ExeFS as the system
+   reads it. */
+static bool readTitleName(u64 tid, FS_MediaType media, char* out, size_t size)
+{
+    u32 archPath[4] = { (u32)tid, (u32)(tid >> 32), (u32)media, 0 };
+    static const u32 filePath[5] = { 0, 0, 2, 0x6E6F6369u /* "icon" */, 0 };
+    FS_Path ap = { PATH_BINARY, sizeof(archPath), archPath };
+    FS_Path fp = { PATH_BINARY, sizeof(filePath), filePath };
+    Handle h;
+    if (R_FAILED(FSUSER_OpenFileDirectly(&h, ARCHIVE_SAVEDATA_AND_CONTENT, ap, fp, FS_OPEN_READ, 0))) return false;
+    u8* buf = (u8*)malloc(0x2008);
+    u32 rd = 0;
+    bool ok = buf && R_SUCCEEDED(FSFILE_Read(h, &rd, 0, buf, 0x2008)) && rd == 0x2008 && memcmp(buf, "SMDH", 4) == 0;
+    FSFILE_Close(h);
+    if (ok)
+    {
+        const int langs[3] = { g_lang == LANG_DE ? 3 : 1, 1, 0 };   /* (SMDH: 0 ja, 1 en, 3 de) */
+        ok = false;
+        for (int l = 0; l < 3 && !ok; l++)
+        {
+            const u16* t = (const u16*)(buf + 8 + langs[l] * 0x200);
+            size_t o = 0;
+            for (int i = 0; i < 0x40 && t[i] && o + 4 < size; i++)
+            {
+                u16 c = t[i];
+                if (c == '\n') c = ' ';
+                if (c < 0x80) out[o++] = (char)c;
+                else if (c < 0x800) { out[o++] = (char)(0xC0 | (c >> 6)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+                else { out[o++] = (char)(0xE0 | (c >> 12)); out[o++] = (char)(0x80 | ((c >> 6) & 0x3F)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+            }
+            out[o] = 0;
+            ok = o > 0;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
 static void readInstalled(void)
 {
     /* its own buffer: two emulators' server threads can ask at the same time */
     u64* ids = (u64*)malloc(sizeof(u64) * 1024);
-    if (!ids) return;
+    u8* med = (u8*)malloc(1024);
+    if (!ids || !med) { free(ids); free(med); return; }
     int n = 0;
     bool ok = false;
     SVC_BEGIN();
@@ -1515,42 +1604,91 @@ static void readInstalled(void)
             ok = true;
             if (count > (u32)(1024 - n)) count = (u32)(1024 - n);
             if (count && R_FAILED(AM_GetTitleList(&read, media[m], count, ids + n))) read = 0;
+            for (u32 k = 0; k < read; k++) med[n + (int)k] = (u8)media[m];
             n += (int)read;
         }
     }
     SVC_END();
+    /* the games among them, with names: known ones from before, new ones read (once each) */
+    static InstGame games[MAX_INSTGAMES];   /* (only this function, under g_instLock) */
+    LightLock_Lock(&g_instLock);
+    int ng = 0;
+    for (int i = 0; i < n && ng < MAX_INSTGAMES; i++)
+    {
+        if (!isGameTitle(ids[i])) continue;
+        bool known = false;
+        GLOCK();
+        for (int k = 0; k < g_instGameCount; k++)
+            if (g_instGames[k].tid == ids[i]) { games[ng] = g_instGames[k]; known = true; break; }
+        GUNLOCK();
+        if (!known)
+        {
+            if (g_svcClosing || g_suspended) continue;   /* (HOME Menu / sleep: next time) */
+            games[ng].tid = ids[i];
+            if (!readTitleName(ids[i], (FS_MediaType)med[i], games[ng].name, sizeof(games[ng].name)))
+                continue;   /* no icon data: not shown (no name to show) */
+        }
+        games[ng].media = med[i];
+        ng++;
+    }
     GLOCK();
     memcpy(g_instIds, ids, sizeof(u64) * (size_t)n);
     g_instCount = ok ? n : -1;
+    memcpy(g_instGames, games, sizeof(InstGame) * (size_t)ng);
+    g_instGameCount = ng;
     g_instGen++;
     GUNLOCK();
+    LightLock_Unlock(&g_instLock);
     free(ids);
+    free(med);
 }
 
-/* the "3DS" marks of the list, from what is known to be installed */
+/* the list of the 3DS tab anew: Azahar's games (marked when installed here too) and the
+   games installed here that Azahar does not have */
 static void markInstalled(void)
 {
-    /* g_lib is the main thread's own; only the installed ids are shared (g_lock): copied out,
-       the comparing (up to 512 x 1024) outside the lock - the input thread takes it every ms */
-    static u64 ids[1024];   /* (main thread only) */
+    /* g_lib is the main thread's own; the installed ids and games are shared (g_lock): copied
+       out, the comparing outside the lock - the input thread takes it every ms */
+    static u64 ids[1024];                    /* (main thread only) */
+    static InstGame games[MAX_INSTGAMES];    /* (main thread only - g_lib points into it) */
     GLOCK();
     int n = g_instCount;
     if (n > 0) memcpy(ids, g_instIds, sizeof(u64) * (size_t)n);
+    int ng = g_instGameCount;
+    memcpy(games, g_instGames, sizeof(InstGame) * (size_t)ng);
     GUNLOCK();
-    for (int i = 0; i < g_libCount; i++)
+    g_libCount = 0;
+    for (int i = 0; i < g_libAzCount && g_libCount < MAX_LIB; i++)
     {
-        g_lib[i].on3ds = false;
+        LibGame* g = &g_lib[g_libCount++];
+        *g = g_libAz[i];
+        g->onPc = true;
+        g->on3ds = false;
         for (int j = 0; j < n; j++)
-            if (g_lib[i].tid == ids[j]) { g_lib[i].on3ds = true; break; }
+            if (g->tid == ids[j]) { g->on3ds = true; break; }
     }
+    for (int k = 0; k < ng && g_libCount < MAX_LIB; k++)
+    {
+        bool inAz = false;
+        for (int i = 0; i < g_libAzCount; i++)
+            if (g_libAz[i].tid == games[k].tid) { inAz = true; break; }
+        if (inAz) continue;
+        LibGame* g = &g_lib[g_libCount++];
+        g->path = NULL;
+        g->name = games[k].name;
+        g->tid = games[k].tid;
+        g->on3ds = true;
+        g->onPc = false;
+    }
+    qsort(g_lib, g_libCount, sizeof(LibGame), cmpLib);
 }
 
 static void takeLibrary(char* text)
 {
     free(g_libBuf);
     g_libBuf = text;
-    g_libCount = 0;
-    for (char* p = text; p && *p && g_libCount < MAX_LIB; )
+    g_libAzCount = 0;
+    for (char* p = text; p && *p && g_libAzCount < MAX_LIB; )
     {
         char* nl = strchr(p, '\n');
         if (nl) *nl = '\0';
@@ -1559,24 +1697,23 @@ static void takeLibrary(char* text)
         if (t1 && t2)
         {
             *t1 = *t2 = '\0';
-            LibGame* g = &g_lib[g_libCount++];
+            LibGame* g = &g_libAz[g_libAzCount++];
             g->tid = strtoull(p, NULL, 16);
             g->path = t1 + 1;
             g->name = t2[1] ? t2 + 1 : t1 + 1;
             g->on3ds = false;
+            g->onPc = true;
         }
         p = nl ? nl + 1 : NULL;
     }
-    /* which of them are installed here (their save can come from this 3DS) - known from
-       the server thread (readInstalled) */
+    /* with the games installed here (known from the server thread, readInstalled) */
     markInstalled();
-    qsort(g_lib, g_libCount, sizeof(LibGame), cmpLib);
 }
 
 /* the user picked a 3DS game: Azahar starts it (path from its own game list) */
 static void requestLaunchLib(int idx)
 {
-    if (idx < 0 || idx >= g_libCount) return;
+    if (idx < 0 || idx >= g_libCount || !g_lib[idx].path) return;
     const LibGame* g = &g_lib[idx];
     if (g_connected[1]) switchActive(LINK_CLIENT_AZAHAR);   /* 3DS games run in Azahar */
     GLOCK();
@@ -7597,6 +7734,7 @@ static void stateThread(void* arg)
         u64 now = osGetTime();
         if (g_suspended) { svcSleepThread(200000000LL); continue; }   /* (HOME Menu, asleep) */
         if (g_kmemWant) { g_kmemWant = 0; kmemSnapshot(); }
+        if (g_instWanted) { g_instWanted = false; readInstalled(); }
         bool bat = lastBattery == 0 || now - lastBattery >= 30000;
         if (bat) lastBattery = now;
         {
@@ -7654,6 +7792,7 @@ int main(int argc, char** argv)
     LightLock_Init(&g_acceptLock);
     LightLock_Init(&g_slotLock);
     LightLock_Init(&g_favsLock);
+    LightLock_Init(&g_instLock);
     static aptHookCookie hookCookie;
     aptHook(&hookCookie, aptHookFunc, NULL);
     /* HOME opens the 3DS Link menu (games never see it); HOME in the menu: the HOME Menu */
@@ -7880,24 +8019,40 @@ int main(int argc, char** argv)
         /* a new game list from Azahar; the titles installed here known anew */
         {
             static u32 instSeen = 0;
-            if (instSeen != g_instGen)
-            {
-                instSeen = g_instGen;
-                markInstalled();
-            }
             GLOCK();
             char* lib = g_libPending;
             g_libPending = NULL;
             GUNLOCK();
-            if (lib)
+            bool instNew = instSeen != g_instGen;
+            if (lib || instNew)
             {
-                char keep[LINK_MAX_PATH] = "";
-                if (menuCursor >= 0 && g_tab == 1 && menuCursor < g_libCount) snprintf(keep, sizeof(keep), "%s", g_lib[menuCursor].path);
-                STAGE("game list from Azahar");
-                takeLibrary(lib);
-                int i = keep[0] ? findLib(keep) : -1;
-                if (g_tab == 1) menuCursor = i >= 0 ? i : (menuCursor < g_libCount ? menuCursor : 0);
-                else tabCursor[1] = 0;
+                /* the cursor stays on the same game */
+                char keep[220] = "";
+                int cur = g_tab == 1 ? menuCursor : tabCursor[1];
+                if (cur >= 0 && cur < g_libCount) libFavKey(&g_lib[cur], keep, sizeof(keep));
+                instSeen = g_instGen;
+                if (lib) { STAGE("game list from Azahar"); takeLibrary(lib); }
+                else markInstalled();
+                int i = keep[0] ? findLibKey(keep) : -1;
+                int c = i >= 0 ? i : (cur < g_libCount ? cur : 0);
+                if (c < 0) c = 0;
+                if (g_tab == 1) menuCursor = c;
+                else tabCursor[1] = c;
+            }
+        }
+        /* the DS list: what is on the PC changed - sorted anew (on the PC first), the cursor
+           stays on the same game */
+        {
+            static u32 pcSeen = 0;
+            if (pcSeen != g_onPcVersion && g_gameCount > 0)
+            {
+                pcSeen = g_onPcVersion;
+                int cur = g_tab == 0 ? menuCursor : tabCursor[0];
+                char keep[256] = "";
+                if (cur >= 0 && cur < g_gameCount) snprintf(keep, sizeof(keep), "%s", g_games[cur]);
+                sortGames();
+                int i = keep[0] ? findGame(keep) : -1;
+                if (i >= 0) { if (g_tab == 0) menuCursor = i; else tabCursor[0] = i; }
             }
         }
         int listCount = g_tab == 1 ? g_libCount : g_gameCount;
@@ -8618,7 +8773,7 @@ int main(int argc, char** argv)
         /* Azahar: the game selected in the 3DS tab, while none runs (its save is in use then) */
         int bakLib = -1;
         bool azRuns = native ? g_gameStarted : g_saved[1].started;
-        if (!azRuns && g_tab == 1 && menuCursor >= 0 && menuCursor < g_libCount) bakLib = menuCursor;
+        if (!azRuns && g_tab == 1 && menuCursor >= 0 && menuCursor < g_libCount && g_lib[menuCursor].path) bakLib = menuCursor;
         if (g_tab == 1) bakGame = -1;   /* the 3DS list: Azahar's backups */
         if (bakGame >= 0 && g_connected[0] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
@@ -8914,19 +9069,28 @@ int main(int argc, char** argv)
             }
             if (g_tab == 1 && (mk & KEY_X) && g_libCount > 0)
             {
-                char key[220], keep[LINK_MAX_PATH];
+                char key[220];
                 libFavKey(&g_lib[menuCursor], key, sizeof(key));
-                snprintf(keep, sizeof(keep), "%s", g_lib[menuCursor].path);
                 toggleFav(key);
                 qsort(g_lib, g_libCount, sizeof(LibGame), cmpLib);
-                int i = findLib(keep);
+                int i = findLibKey(key);
                 if (i >= 0) menuCursor = i;
             }
-            if (g_tab == 1 && (mk & KEY_Y) && g_connected[1])
+            if (g_tab == 1 && (mk & KEY_Y))
             {
-                GLOCK();
-                g_haveLibReqEv |= (1u << 1);   /* Azahar sends its list again */
-                GUNLOCK();
+                if (g_connected[1])
+                {
+                    GLOCK();
+                    g_haveLibReqEv |= (1u << 1);   /* Azahar sends its list again (and the installed games are read with it) */
+                    GUNLOCK();
+                }
+                else g_instWanted = true;          /* the installed games anew */
+            }
+            if ((mk & KEY_A) && listCount > 0 && g_tab == 1 && !g_lib[menuCursor].path)
+            {
+                /* only on this 3DS: Azahar does not have it */
+                setStatusText(T(S_ONLY_3DS));
+                mk &= ~KEY_A;
             }
             if ((mk & KEY_A) && listCount > 0)
             {
@@ -9333,14 +9497,15 @@ int main(int argc, char** argv)
                 if (i < listCount)
                 {
                     char name[300];
-                    bool fav, mark;
+                    bool fav, mark, grey = false;
                     const char* markText;
                     if (g_tab == 1)
                     {
                         utf8ToCp437(name, sizeof(name), g_lib[i].name);
                         fav = libIsFav(&g_lib[i]);
-                        mark = g_lib[i].on3ds;
-                        markText = " 3DS";
+                        mark = g_lib[i].onPc;
+                        markText = " PC";
+                        grey = !g_lib[i].onPc;
                     }
                     else
                     {
@@ -9364,8 +9529,8 @@ int main(int argc, char** argv)
                         shown = name + off;
                     }
                     if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%-43.43s%-4s", fav ? '*' : ' ', shown, mark ? markText : "");
-                    else if (fav) setLine(11 + r, "\x1b[33m*\x1b[0m %-43.43s\x1b[32m%s", shown, mark ? markText : "");
-                    else setLine(11 + r, "  %-43.43s\x1b[32m%s", shown, mark ? markText : "");
+                    else if (fav) setLine(11 + r, "\x1b[33m*\x1b[0m %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
+                    else setLine(11 + r, "  %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                 }
                 else if (r == 0 && listCount == 0)
                     setLine(11 + r, "\x1b[31m  %s", T(g_tab == 1 ? S_NO_LIB : S_NO_GAMES));
