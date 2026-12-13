@@ -9,8 +9,8 @@ Das Spiel läuft am PC. Der 3DS zeigt beide Bildschirme, schickt Tasten, Circle 
 und Touchscreen, hält die Spielstände und trägt die Spielzeit in sein Aktivitätslog ein.
 Beide Emulatoren können gleichzeitig verbunden sein.
 
-**Getestet mit:** New 3DS XL mit Luma3DS v13.4, Windows-PC, WLAN über eine FRITZ!Box
-(2,4 GHz). Andere Geräte und Einstellungen sind nicht getestet.
+**Getestet mit:** New 3DS XL mit Luma3DS v13.4 und einem Windows-PC. Andere Geräte und
+Einstellungen sind nicht getestet.
 
 Für die Spiele brauchst du deine eigenen Kopien. Diese App hilft nicht dabei, welche zu
 bekommen.
