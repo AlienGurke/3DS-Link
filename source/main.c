@@ -91,6 +91,12 @@ static volatile bool g_suspended = false;   /* in the HOME Menu or asleep: backg
 /* HOME Menu visits: when the app went there and came back (osGetTime) - the HOME press that
    brings it back is not taken as a new one, and the time there is not played time */
 static volatile u64 g_homeAt = 0, g_homeBackAt = 0;
+/* Back from the HOME Menu by pressing HOME there: that press reaches the app as well, after
+   it is back - up to ~1-2 s later (the HOME Menu's closing animation). It is not taken: once,
+   within 2 s of coming back (13.12.: 0.8 s was too short - HOME in the HOME Menu then
+   seemed not to work: the press opened the 3DS Link menu or went straight back). */
+#define HOME_SWALLOW_MS 2000
+static volatile bool g_homeSwallow = false;
 static volatile bool g_homeNote = false;   /* a visit for the Activity Log thread to note */
 static u64 g_appStart = 0;   /* when the app started (osGetTime) */
 static volatile bool g_arcHurry = false;    /* the app ends: no waiting, no system data */
@@ -5957,6 +5963,8 @@ static void aptHookFunc(APT_HookType hook, void* param)
         if (hook == APTHOOK_ONSUSPEND)
         {
             g_homeAt = osGetTime();
+            if (g_homeBackAt && g_homeAt - g_homeBackAt < 5000)
+                playCheckLog("home: to the HOME Menu again %lu ms after coming back\n", (unsigned long)(g_homeAt - g_homeBackAt));
             svcCloseAll();   /* its sessions free for the HOME Menu */
         }
     }
@@ -5968,6 +5976,7 @@ static void aptHookFunc(APT_HookType hook, void* param)
            app back (12.12.). For a moment no HOME press counts. */
         aptSetHomeAllowed(false);
         g_homeBackAt = osGetTime();
+        g_homeSwallow = true;
         if (g_homeAt) g_homeNote = true;
         g_topRefresh = true;
         svcOpenAll();
@@ -8263,8 +8272,13 @@ int main(int argc, char** argv)
         int localAsk = askActive ? LA_NONE : g_localAsk;
         STAGE("menus");
         bool homeRejected = aptCheckHomePressRejected();
-        if (homeRejected && g_homeBackAt && osGetTime() - g_homeBackAt < 800)
-            playCheckLog("home: HOME press right after coming back from the HOME Menu - not taken\n");
+        if (g_homeSwallow && g_homeBackAt && osGetTime() - g_homeBackAt >= HOME_SWALLOW_MS) g_homeSwallow = false;
+        if (homeRejected && g_homeSwallow)
+        {
+            g_homeSwallow = false;
+            playCheckLog("home: HOME press %lu ms after coming back from the HOME Menu - the one that brought it back, not taken\n",
+                         (unsigned long)(osGetTime() - g_homeBackAt));
+        }
         else if (homeRejected)
         {
             /* HOME outside the menu: the 3DS Link menu (in it HOME goes to the system) */
@@ -9362,7 +9376,7 @@ int main(int argc, char** argv)
         {
             bool homeToSystem = (g_linkMenuOpen || g_clockOpen || g_timeOpen || g_bakOpen ||
                                  g_askActive || g_localAsk != LA_NONE) &&
-                                !(g_homeBackAt && osGetTime() - g_homeBackAt < 800);
+                                !g_homeSwallow;
             if (homeToSystem != aptIsHomeAllowed()) aptSetHomeAllowed(homeToSystem);
         }
         STAGE("swap, vblank");
