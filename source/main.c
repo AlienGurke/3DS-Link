@@ -8257,9 +8257,14 @@ int main(int argc, char** argv)
                        restart closes all the app's sockets first (SOCU_CloseSockets) and left
                        the system's handle counts unchanged in the same log - the leak behind the
                        crashes at quitting came from sockets left open, not from the restart. */
-                    bool tcpDead = g_wakeAt && g_wakeUdpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt &&
-                                   now - g_wakeUdpAt >= 3000 && g_wakeListenAt >= g_wakeAt &&
-                                   now - g_wakeListenAt >= 3000;
+                    /* (signed: the other threads stamp their times after "now" was taken here -
+                       13.12.: unsigned, a stamp a few ms newer than "now" counted as ages old, and
+                       the restart came right when listening worked, 3 times; each time the
+                       connection then took 16-17 s instead of ~0.5 s) */
+                    u64 udpAt = g_wakeUdpAt, lisAt = g_wakeListenAt;
+                    bool tcpDead = g_wakeAt && udpAt >= g_wakeAt && g_wakeTcpAt < g_wakeAt &&
+                                   (s64)(now - udpAt) >= 3000 && lisAt >= g_wakeAt &&
+                                   (s64)(now - lisAt) >= 3000;
                     bool wanted = wakeTries == 0 || !g_socUp || serviceBroken || (tcpDead && wakeTries < 2);
                     /* (the datagram case needs no further wait: the 15 s set after a restart
                        without an address held it back - 12.12.: datagrams at +1.8 s, the
