@@ -2728,6 +2728,32 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         return sendResponse(fd, h, LINK_OK, t, n);
     }
 
+    case LINK_CMD_CFGBLOCK:
+    {
+        /* a block of the system settings, for the emulator's own settings (13.12.: "take
+           from the 3DS > system data"): only user name, birthday, language, country */
+        if (h->len < 8) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+        u32 blk = ((u32*)payload)[0], size = ((u32*)payload)[1];
+        bool allowed = (blk == 0x000A0000u && size == 0x1C) || (blk == 0x000A0001u && size == 2) ||
+                       (blk == 0x000A0002u && size == 1) || (blk == 0x000B0000u && size == 4);
+        if (!allowed) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+        u8 data[0x1C];
+        Result r = -1;
+        SVC_BEGIN();
+        if (g_svcCfg)
+        {
+            r = CFG_GetConfigInfoBlk8(size, blk, data);
+            if (R_FAILED(r)) r = CFGU_GetConfigInfoBlk2(size, blk, data);
+        }
+        SVC_END();
+        if (R_FAILED(r))
+        {
+            playCheckLog("settings: block %08lX not readable (%08lX)\n", (unsigned long)blk, (unsigned long)r);
+            return sendResponse(fd, h, LINK_ERR_IO, NULL, 0);
+        }
+        return sendResponse(fd, h, LINK_OK, data, size);
+    }
+
     case LINK_CMD_ARCREAD:
     {
         /* a part of a file in a system archive (Mii database, saves, extdata) */
