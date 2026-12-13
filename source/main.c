@@ -1614,6 +1614,34 @@ static void readInstalled(void)
     /* the games among them, with names: known ones from before, new ones read (once each) */
     static InstGame games[MAX_INSTGAMES];   /* (only this function, under g_instLock) */
     LightLock_Lock(&g_instLock);
+    /* names known from before (sdmc:/3ds/3DS-Link/titles.txt): the list is there at once,
+       only new games are read (13.12.: ~150 games took a moment at every start) */
+    static bool cacheRead = false;
+    bool cacheNew = false;
+    if (!cacheRead)
+    {
+        cacheRead = true;
+        FILE* f = fopen("sdmc:/3ds/3DS-Link/titles.txt", "r");
+        if (f)
+        {
+            char line[160];
+            GLOCK();
+            while (fgets(line, sizeof(line), f) && g_instGameCount < MAX_INSTGAMES)
+            {
+                char* t = strchr(line, '\t');
+                if (!t) continue;
+                *t++ = 0;
+                t[strcspn(t, "\r\n")] = 0;
+                if (!*t) continue;
+                InstGame* g = &g_instGames[g_instGameCount++];
+                g->tid = strtoull(line, NULL, 16);
+                g->media = MEDIATYPE_SD;
+                snprintf(g->name, sizeof(g->name), "%s", t);
+            }
+            GUNLOCK();
+            fclose(f);
+        }
+    }
     int ng = 0;
     for (int i = 0; i < n && ng < MAX_INSTGAMES; i++)
     {
@@ -1629,6 +1657,7 @@ static void readInstalled(void)
             games[ng].tid = ids[i];
             if (!readTitleName(ids[i], (FS_MediaType)med[i], games[ng].name, sizeof(games[ng].name)))
                 continue;   /* no icon data: not shown (no name to show) */
+            cacheNew = true;
         }
         games[ng].media = med[i];
         ng++;
@@ -1650,6 +1679,24 @@ static void readInstalled(void)
     g_instGameCount = ng;
     g_instGen++;
     GUNLOCK();
+    if (cacheNew && ok)
+    {
+        /* (written as .new and swapped, like the settings) */
+        mkdir("sdmc:/3ds/3DS-Link", 0777);
+        FILE* f = fopen("sdmc:/3ds/3DS-Link/titles.txt.new", "w");
+        if (f)
+        {
+            for (int k = 0; k < ng; k++)
+                if (games[k].media == MEDIATYPE_SD)
+                    fprintf(f, "%016llX\t%s\n", (unsigned long long)games[k].tid, games[k].name);
+            bool good = fclose(f) == 0;
+            if (good)
+            {
+                remove("sdmc:/3ds/3DS-Link/titles.txt");
+                rename("sdmc:/3ds/3DS-Link/titles.txt.new", "sdmc:/3ds/3DS-Link/titles.txt");
+            }
+        }
+    }
     LightLock_Unlock(&g_instLock);
     free(ids);
     free(med);
