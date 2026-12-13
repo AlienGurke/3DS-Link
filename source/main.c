@@ -7372,10 +7372,23 @@ static void __attribute__((noinline)) kmemCopyKernel(KmemArgs* a)
    addresses, which belong to this kernel version - if they don't match, the counts are 0. */
 #define KOBJ_FIRST 0xFFF70000u
 #define KOBJ_PAGES 61u            /* 0xFFF70000..0xFFFAD000: the kernel's object memory */
-typedef struct { u32 ports, threads, ended, pages; } KobjCount;
+#define KOBJ_OWNERS 16
+typedef struct { u32 ports, threads, ended, pages; u32 nOwn; char own[KOBJ_OWNERS][8]; u32 ownCnt[KOBJ_OWNERS]; u32 ownTid[KOBJ_OWNERS]; } KobjCount;
 static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
 {
-    c->ports = c->threads = c->ended = c->pages = 0;
+    c->ports = c->threads = c->ended = c->pages = c->nOwn = 0;
+    /* An object may run on into the next page (13.12.: threads near a page end were not
+       counted) - so first every page is checked; if any is not ordinary memory, nothing is
+       read at all */
+    for (u32 p = 0; p < KOBJ_PAGES; p++)
+    {
+        u32 va = KOBJ_FIRST + p * 0x1000u, par;
+        __asm__ volatile("mcr p15, 0, %0, c7, c8, 0" : : "r"(va));
+        __asm__ volatile("mcr p15, 0, %0, c7, c5, 4" : : "r"(0));
+        __asm__ volatile("mrc p15, 0, %0, c7, c4, 0" : "=r"(par));
+        u32 pa = par & 0xFFFFF000u;
+        if ((par & 1) || !(pa >= 0x1FF80000u && pa < 0x20000000u)) { c->pages = p; return; }
+    }
     for (u32 p = 0; p < KOBJ_PAGES; p++)
     {
         u32 va = KOBJ_FIRST + p * 0x1000u, par;
@@ -7391,10 +7404,36 @@ static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
         {
             u32 x = w[i];
             if (x == 0xFFF2E664u) c->ports++;
-            else if (x == 0xFFF2E7FCu && i + 31u < 1024u && w[i + 11] == 0xFFF2E868u)
+            else if (x == 0xFFF2E7FCu && va + i * 4u + 0xB0u <= KOBJ_FIRST + KOBJ_PAGES * 0x1000u && w[i + 11] == 0xFFF2E868u)
             {
                 c->threads++;
-                if (((const volatile u8*)&w[i])[0x7D]) c->ended++;
+                if (((const volatile u8*)&w[i])[0x7D])
+                {
+                    c->ended++;
+                    /* whose: thread +0x80 owner process, process +0xB8 code set, code set +0x50
+                       name (8 bytes) - read only if each pointer lies in the object memory */
+                    u32 own = w[i + 0x20], tid = w[i + 0x21];
+                    char nm[8] = { '?', 0, 0, 0, 0, 0, 0, 0 };
+                    if (own >= KOBJ_FIRST && own < KOBJ_FIRST + KOBJ_PAGES * 0x1000u - 0x100u)
+                    {
+                        u32 cs = *(const volatile u32*)(own + 0xB8u);
+                        if (cs >= KOBJ_FIRST && cs < KOBJ_FIRST + KOBJ_PAGES * 0x1000u - 0x60u)
+                            for (int k = 0; k < 8; k++) nm[k] = *(const volatile char*)(cs + 0x50u + k);
+                    }
+                    u32 j;
+                    for (j = 0; j < c->nOwn; j++)
+                    {
+                        int same = 1;
+                        for (int k = 0; k < 8; k++) if (c->own[j][k] != nm[k]) { same = 0; break; }
+                        if (same) break;
+                    }
+                    if (j == c->nOwn && c->nOwn < KOBJ_OWNERS)
+                    {
+                        for (int k = 0; k < 8; k++) c->own[j][k] = nm[k];
+                        c->ownCnt[j] = 0; c->ownTid[j] = 0; c->nOwn++;
+                    }
+                    if (j < c->nOwn) { c->ownCnt[j]++; if (tid > c->ownTid[j]) c->ownTid[j] = tid; }
+                }
             }
         }
     }
@@ -7408,8 +7447,20 @@ static void kobjLine(const char* when)
         playCheckLog("kernel objects %s: not counted (other kernel version, %lu pages)\n", when, (unsigned long)c.pages);
         return;
     }
-    playCheckLog("kernel objects %s: ports %lu of 153, threads %lu of 300 (%lu of them ended)\n", when,
-                 (unsigned long)c.ports, (unsigned long)c.threads, (unsigned long)c.ended);
+    /* the ended threads by process: name count (newest thread id) - which service keeps them */
+    char by[200];
+    int n = 0;
+    by[0] = 0;
+    for (u32 j = 0; j < c.nOwn && n < (int)sizeof(by) - 24; j++)
+    {
+        char nm[9];
+        memcpy(nm, c.own[j], 8);
+        nm[8] = 0;
+        for (int k = 0; k < 8; k++) if (nm[k] && (nm[k] < 32 || nm[k] > 126)) nm[k] = '?';
+        n += snprintf(by + n, sizeof(by) - n, " %s:%lu(%lu)", nm, (unsigned long)c.ownCnt[j], (unsigned long)c.ownTid[j]);
+    }
+    playCheckLog("kernel objects %s: ports %lu of 153, threads %lu of 300 (%lu of them ended:%s)\n", when,
+                 (unsigned long)c.ports, (unsigned long)c.threads, (unsigned long)c.ended, by);
 }
 
 static void __attribute__((unused)) kmemSnapshot(void)
