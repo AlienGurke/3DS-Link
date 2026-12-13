@@ -7373,7 +7373,7 @@ static void __attribute__((noinline)) kmemCopyKernel(KmemArgs* a)
    addresses, which belong to this kernel version - if they don't match, the counts are 0. */
 #define KOBJ_FIRST 0xFFF70000u
 #define KOBJ_PAGES 61u            /* 0xFFF70000..0xFFFAD000: the kernel's object memory */
-#define KOBJ_OWNERS 16
+#define KOBJ_OWNERS 64   /* (16 was too few for the live threads: ~45 processes - 13.12.) */
 typedef struct { u32 ports, threads, ended, pages, live; u32 nOwn; char own[KOBJ_OWNERS][8]; u32 ownCnt[KOBJ_OWNERS]; u32 ownTid[KOBJ_OWNERS]; } KobjCount;
 static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
 {
