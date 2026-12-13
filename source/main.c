@@ -1557,9 +1557,11 @@ static bool readTitleName(u64 tid, FS_MediaType media, char* out, size_t size)
     FS_Path fp = { PATH_BINARY, sizeof(filePath), filePath };
     Handle h;
     if (R_FAILED(FSUSER_OpenFileDirectly(&h, ARCHIVE_SAVEDATA_AND_CONTENT, ap, fp, FS_OPEN_READ, 0))) return false;
-    u8* buf = (u8*)malloc(0x2008);
+    /* (an ExeFS file can only be read whole, from 0 - 13.12.: reading only the titles part
+       failed, so no installed game showed) */
+    u8* buf = (u8*)malloc(0x36C0);
     u32 rd = 0;
-    bool ok = buf && R_SUCCEEDED(FSFILE_Read(h, &rd, 0, buf, 0x2008)) && rd == 0x2008 && memcmp(buf, "SMDH", 4) == 0;
+    bool ok = buf && R_SUCCEEDED(FSFILE_Read(h, &rd, 0, buf, 0x36C0)) && rd >= 0x2008 && memcmp(buf, "SMDH", 4) == 0;
     FSFILE_Close(h);
     if (ok)
     {
@@ -1630,6 +1632,16 @@ static void readInstalled(void)
         }
         games[ng].media = med[i];
         ng++;
+    }
+    {
+        static int lastNg = -1;
+        if (ng != lastNg)
+        {
+            lastNg = ng;
+            int cand = 0;
+            for (int i = 0; i < n; i++) if (isGameTitle(ids[i])) cand++;
+            playCheckLog("installed: %d titles, %d of them games, %d with a name\n", n, cand, ng);
+        }
     }
     GLOCK();
     memcpy(g_instIds, ids, sizeof(u64) * (size_t)n);
