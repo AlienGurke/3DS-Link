@@ -5832,6 +5832,7 @@ static char g_hName[HANDLE_PROCS][9];
 static int g_hCount = -1;   /* -1: not noted yet */
 
 static void kobjLine(const char* when);
+static void kobjStartStep(int step);
 static void handlesSurvey(const char* when)
 {
     static u32* buf = NULL;
@@ -7373,7 +7374,7 @@ static void __attribute__((noinline)) kmemCopyKernel(KmemArgs* a)
 #define KOBJ_FIRST 0xFFF70000u
 #define KOBJ_PAGES 61u            /* 0xFFF70000..0xFFFAD000: the kernel's object memory */
 #define KOBJ_OWNERS 16
-typedef struct { u32 ports, threads, ended, pages; u32 nOwn; char own[KOBJ_OWNERS][8]; u32 ownCnt[KOBJ_OWNERS]; u32 ownTid[KOBJ_OWNERS]; } KobjCount;
+typedef struct { u32 ports, threads, ended, pages, live; u32 nOwn; char own[KOBJ_OWNERS][8]; u32 ownCnt[KOBJ_OWNERS]; u32 ownTid[KOBJ_OWNERS]; } KobjCount;
 static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
 {
     c->ports = c->threads = c->ended = c->pages = c->nOwn = 0;
@@ -7407,9 +7408,10 @@ static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
             else if (x == 0xFFF2E7FCu && va + i * 4u + 0xB0u <= KOBJ_FIRST + KOBJ_PAGES * 0x1000u && w[i + 11] == 0xFFF2E868u)
             {
                 c->threads++;
-                if (((const volatile u8*)&w[i])[0x7D])
+                bool isEnded = ((const volatile u8*)&w[i])[0x7D] != 0;
+                if (isEnded) c->ended++;
+                if (c->live ? !isEnded : isEnded)
                 {
-                    c->ended++;
                     /* whose: thread +0x80 owner process, process +0xB8 code set, code set +0x50
                        name (8 bytes) - read only if each pointer lies in the object memory */
                     u32 own = w[i + 0x20], tid = w[i + 0x21];
@@ -7438,9 +7440,36 @@ static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
         }
     }
 }
+/* live threads of the ac and socket services, at three steps of the start: which step of
+   the app makes the thread that each of them keeps after the app has ended (13.12.: one per
+   run each, ac's always 3 ids before socket's) */
+static u32 g_startThr[3][2];
+static void kobjStartStep(int step)
+{
+    static KobjCount c;
+    c.live = 1;
+    svcCustomBackdoorLuma((void*)kobjCountKernel, &c);
+    c.live = 0;
+    g_startThr[step][0] = g_startThr[step][1] = 0xFFFF;
+    for (u32 j = 0; j < c.nOwn; j++)
+    {
+        if (!memcmp(c.own[j], "ac\0", 3)) g_startThr[step][0] = c.ownCnt[j];
+        if (!memcmp(c.own[j], "socket\0", 7)) g_startThr[step][1] = c.ownCnt[j];
+    }
+}
 static void kobjLine(const char* when)
 {
     static KobjCount c;
+    static bool startShown = false;
+    if (!startShown)
+    {
+        startShown = true;
+        playCheckLog("start: live threads of ac/socket - before the services %lu/%lu, after the system services %lu/%lu, after socInit %lu/%lu\n",
+                     (unsigned long)g_startThr[0][0], (unsigned long)g_startThr[0][1],
+                     (unsigned long)g_startThr[1][0], (unsigned long)g_startThr[1][1],
+                     (unsigned long)g_startThr[2][0], (unsigned long)g_startThr[2][1]);
+    }
+    c.live = 0;
     svcCustomBackdoorLuma((void*)kobjCountKernel, &c);
     if (!c.ports && !c.threads)
     {
@@ -7558,7 +7587,9 @@ int main(int argc, char** argv)
     irrstInit();   /* C-stick / ZL / ZR on New 3DS */
     /* the system services, held while the app is in front (see g_svcLock) */
     RecursiveLock_Init(&g_svcLock);
+    kobjStartStep(0);
     svcOpenAll();
+    kobjStartStep(1);
     LightLock_Init(&g_lock);
     LightLock_Init(&g_ackLock);
     LightLock_Init(&g_nackLock);
@@ -7588,6 +7619,7 @@ int main(int argc, char** argv)
     g_payload = (uint8_t*)malloc(LINK_MAX_PAYLOAD + LINK_MAX_PATH + 64);
     g_outbuf = (uint8_t*)malloc(LINK_MAX_PAYLOAD);
     if (socBuf && g_payload && g_outbuf) g_socUp = R_SUCCEEDED(socInit(socBuf, SOC_BUFFERSIZE));
+    kobjStartStep(2);
     if (!g_socUp)
     {
         printf("\x1b[1;1H\x1b[36m%s\x1b[0m\n\n", T(S_TITLE));
