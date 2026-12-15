@@ -50,7 +50,7 @@ X markiert als Favorit, Y lädt neu.
   ersten Start vom 3DS.
 - 3DS: die auf diesem 3DS installierten Spiele und die aus Azahars Spieleliste. „PC“ heißt: in
   Azahars Spieleliste, also startbar; grau: nur auf diesem 3DS.
-- Favoriten stehen oben; bei den Favoriten und beim Rest jeweils zuerst, was am PC ist.
+- Das zuletzt gespielte Spiel steht ganz oben (mit einem Dreieck), danach die Favoriten; bei den Favoriten und beim Rest jeweils zuerst, was am PC ist.
 - Das laufende Spiel auswählen führt nur zurück ins Spiel – es wird nie neu gestartet.
 
 **Zuklappen:** Das Spiel pausiert (Einstellung am PC). Nach dem Aufklappen verbindet sich der
@@ -97,6 +97,7 @@ und beim Zuklappen wie bei einem Spiel auf dem 3DS. Ist es aus, hält der PC die
 | `sd:/3ds/3DS-Link/Language/*.txt` | Texte zum Anpassen (eine neue Datei erscheint als weitere Sprache) |
 | `sd:/3ds/3DS-Link/activity/` | Spielzeit-Archiv (eigene Daten und Kopien der PCs) |
 | `sd:/3ds/3DS-Link/activity-check.txt` | Prüf-Log (Verbindung, Aufwachen, Beenden; ab 1 MB als `activity-check-old.txt` aufgehoben) |
+| `sd:/3ds/3DS-Link/kernel-check` | (leere Datei, nur zur Fehlersuche) solange sie da ist, zählt das Prüf-Log die Kernel-Objekte (Ports, Threads); braucht Luma3DS |
 
 ## Bauen
 

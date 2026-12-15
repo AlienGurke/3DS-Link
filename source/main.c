@@ -1425,13 +1425,15 @@ static void toggleFav(const char* name)
     saveFavs();
 }
 
-/* favourites first, and within favourites and the rest: what is on the PC already first,
-   then alphabetical (13.12., the same as the 3DS tab) */
-typedef struct { char* name; bool fav, pc; } GameSort;
+/* the game played last at the very top ("continue", marked with a triangle), then favourites,
+   and within favourites and the rest: what is on the PC already first, then alphabetical
+   (13.12./15.12., the same as the 3DS tab) */
+typedef struct { char* name; bool last, fav, pc; } GameSort;
 static int cmpGameSort(const void* a, const void* b)
 {
     const GameSort* x = (const GameSort*)a;
     const GameSort* y = (const GameSort*)b;
+    if (x->last != y->last) return x->last ? -1 : 1;
     if (x->fav != y->fav) return x->fav ? -1 : 1;
     if (x->pc != y->pc) return x->pc ? -1 : 1;
     return strcasecmp(x->name, y->name);
@@ -1442,7 +1444,12 @@ static void sortGames(void)
     if (g_gameCount <= 0) return;
     GameSort* t = (GameSort*)malloc(sizeof(GameSort) * (size_t)g_gameCount);
     if (!t) return;
-    for (int i = 0; i < g_gameCount; i++) { t[i].name = g_games[i]; t[i].fav = isFav(g_games[i]); }
+    for (int i = 0; i < g_gameCount; i++)
+    {
+        t[i].name = g_games[i];
+        t[i].fav = isFav(g_games[i]);
+        t[i].last = g_lastGame[0] && strcasecmp(g_games[i], g_lastGame) == 0;
+    }
     GLOCK();
     for (int i = 0; i < g_gameCount; i++) t[i].pc = isOnPcLocked(t[i].name);
     GUNLOCK();
@@ -1540,6 +1547,16 @@ static void libFavKey(const LibGame* g, char* out, size_t size)
     else snprintf(out, size, "3DS:%.200s", g->name);
 }
 
+/* the 3DS game started last (its key as for the favourites; saved as "last3ds=") */
+static char g_lastLib[220] = "";
+static bool libIsLast(const LibGame* g)
+{
+    if (!g_lastLib[0]) return false;
+    char k[220];
+    libFavKey(g, k, sizeof(k));
+    return strcmp(k, g_lastLib) == 0;
+}
+
 static bool libIsFav(const LibGame* g)
 {
     char k[220];
@@ -1552,6 +1569,8 @@ static int cmpLib(const void* a, const void* b)
 {
     const LibGame* x = (const LibGame*)a;
     const LibGame* y = (const LibGame*)b;
+    bool lx = libIsLast(x), ly = libIsLast(y);
+    if (lx != ly) return lx ? -1 : 1;
     bool fx = libIsFav(x), fy = libIsFav(y);
     if (fx != fy) return fx ? -1 : 1;
     if (x->onPc != y->onPc) return x->onPc ? -1 : 1;
@@ -1836,6 +1855,7 @@ static void requestLaunchLib(int idx)
     g_event.savePathLen = 0;
     g_haveEvent = 1u << 1;
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", g->name);
+    libFavKey(g, g_lastLib, sizeof(g_lastLib));
     snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(true));
     GUNLOCK();
     g_gameStarted = true;
@@ -2840,6 +2860,23 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             return sendResponse(fd, h, LINK_ERR_IO, NULL, 0);
         }
         return sendResponse(fd, h, LINK_OK, data, size);
+    }
+
+    case LINK_CMD_TITLEVER:
+    {
+        /* the installed version of a title (the PC compares a game's update with its own) */
+        if (h->len < 8) return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
+        u64 tid;
+        memcpy(&tid, payload, 8);
+        AM_TitleEntry e;
+        memset(&e, 0, sizeof(e));
+        Result r = -1;
+        SVC_BEGIN();
+        if (g_svcAm) r = AM_GetTitleInfo(MEDIATYPE_SD, 1, &tid, &e);
+        SVC_END();
+        if (R_FAILED(r)) return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
+        u16 ver = e.version;
+        return sendResponse(fd, h, LINK_OK, &ver, 2);
     }
 
     case LINK_CMD_ARCREAD:
@@ -5783,7 +5820,22 @@ static void inputThread(void* arg)
                connection counts) */
             lastUdpIn = osGetTime();
             wakeStamp(&g_wakeUdpAt);
-            if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
+            if (n == 8 && msg[0] == LINK_UDP_FIND)
+            {
+                /* a PC looking for this 3DS (its saved address did not answer): say where */
+                LinkFindReply r;
+                memset(&r, 0, sizeof(r));
+                r.magic = LINK_UDP_HERE;
+                r.nonce = msg[1];
+                r.version = LINK_VERSION;
+                bool isNew = false;
+                APT_CheckNew3DS(&isNew);
+                snprintf(r.name, sizeof(r.name), "%s", isNew ? "New 3DS" : "3DS");
+                snprintf(r.console, sizeof(r.console), "%s", g_arcName);
+                sendto(g_udpFd, &r, sizeof(r), 0, (struct sockaddr*)&from, sizeof(from));
+                continue;
+            }
+                        if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
             {
                 /* + which emulator it is (older ones: the active one) */
                 int c = n == 8 ? CI(msg[1]) : CI(g_client);
@@ -6428,6 +6480,11 @@ static void loadConfig(void)
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
         else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR : LINK_CLIENT_MELONDS;
+        else if (strncmp(line, "last3ds=", 8) == 0)
+        {
+            snprintf(g_lastLib, sizeof(g_lastLib), "%s", line + 8);
+            g_lastLib[strcspn(g_lastLib, "\r\n")] = '\0';
+        }
         else if (strncmp(line, "last=", 5) == 0)
         {
             snprintf(g_lastGame, sizeof(g_lastGame), "%s", line + 5);
@@ -6495,6 +6552,7 @@ static void saveConfigLocked(void)
     fprintf(f, "client=%d\n", (int)g_client);
     fprintf(f, "romdir=%s\n", g_romDir);
     if (g_lastGame[0]) fprintf(f, "last=%s\n", g_lastGame);
+    if (g_lastLib[0]) fprintf(f, "last3ds=%s\n", g_lastLib);
     bool ok = fflush(f) == 0 && !ferror(f);
     ok = fclose(f) == 0 && ok;
     if (!ok) { remove(CONFIG_PATH ".new"); return; }
@@ -7821,9 +7879,21 @@ static void __attribute__((noinline)) kobjCountKernel(KobjCount* c)
    the app makes the thread that each of them keeps after the app has ended (13.12.: one per
    run each, ac's always 3 ids before socket's) */
 static u32 g_startThr[3][2];
+/* These counts read the kernel's memory (Luma's backdoor) - a tool for looking into problems,
+   not for every start: only while the file sd:/3ds/3DS-Link/kernel-check exists (15.12.) */
+static bool kobjWanted(void)
+{
+    static int wanted = -1;
+    if (wanted < 0)
+    {
+        struct stat st;
+        wanted = lumaRuns() && stat("sdmc:/3ds/3DS-Link/kernel-check", &st) == 0 ? 1 : 0;
+    }
+    return wanted == 1;
+}
 static void kobjStartStep(int step)
 {
-    if (!lumaRuns()) return;
+    if (!kobjWanted()) return;
     static KobjCount c;
     c.live = 1;
     svcCustomBackdoorLuma((void*)kobjCountKernel, &c);
@@ -7837,7 +7907,7 @@ static void kobjStartStep(int step)
 }
 static void kobjLine(const char* when)
 {
-    if (!lumaRuns()) return;
+    if (!kobjWanted()) return;
     static KobjCount c;
     static bool startShown = false;
     if (!startShown)
@@ -9037,7 +9107,7 @@ int main(int argc, char** argv)
                     else g_menuOpen = true;
                     break;
                 case LA_SWITCH:
-                    if (yes && g_switchTab == 1) requestLaunchLib(g_switchIdx);
+                    if (yes && g_switchTab == 1) { requestLaunchLib(g_switchIdx); saveConfig(); }
                     else if (yes) { requestLaunch(g_switchIdx); saveConfig(); }
                     break;
                 case LA_STOP:
@@ -9307,7 +9377,7 @@ int main(int argc, char** argv)
                     g_menuOpen = false;
                     g_haveResumeEv |= (u8)(1u << g_tab);
                 }
-                else if ((g_tab == 1) != native) { if (g_tab == 1) requestLaunchLib(menuCursor); else { requestLaunch(menuCursor); saveConfig(); } }
+                else if ((g_tab == 1) != native) { if (g_tab == 1) { requestLaunchLib(menuCursor); saveConfig(); } else { requestLaunch(menuCursor); saveConfig(); } }
                 else if (g_gameStarted && strcmp(base, g_currentGame) == 0)
                 {
                     /* the game that runs anyway: just go back to it, never restart it */
@@ -9321,7 +9391,7 @@ int main(int argc, char** argv)
                     g_switchTab = g_tab;
                     g_localAsk = LA_SWITCH;
                 }
-                else if (g_tab == 1) requestLaunchLib(menuCursor);
+                else if (g_tab == 1) { requestLaunchLib(menuCursor); saveConfig(); }
                 else
                 {
                     requestLaunch(menuCursor);
@@ -9683,12 +9753,13 @@ int main(int argc, char** argv)
                 if (i < listCount)
                 {
                     char name[300];
-                    bool fav, mark, grey = false;
+                    bool fav, mark, grey = false, last;
                     const char* markText;
                     if (g_tab == 1)
                     {
                         utf8ToCp437(name, sizeof(name), g_lib[i].name);
                         fav = libIsFav(&g_lib[i]);
+                        last = libIsLast(&g_lib[i]);
                         mark = g_lib[i].onPc;
                         markText = " PC";
                         grey = !g_lib[i].onPc;
@@ -9699,6 +9770,7 @@ int main(int argc, char** argv)
                         size_t n0 = strlen(name);
                         if (n0 > 4 && strcasecmp(name + n0 - 4, ".nds") == 0) name[n0 - 4] = '\0';
                         fav = isFav(g_games[i]);
+                        last = g_lastGame[0] && strcasecmp(g_games[i], g_lastGame) == 0;
                         GLOCK();
                         mark = isOnPcLocked(g_games[i]);
                         GUNLOCK();
@@ -9714,8 +9786,10 @@ int main(int argc, char** argv)
                         int off = t < 6 ? 0 : t < 6 + steps ? t - 6 : steps;
                         shown = name + off;
                     }
-                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%-43.43s%-4s", fav ? '*' : ' ', shown, mark ? markText : "");
-                    else if (fav) setLine(11 + r, "\x1b[33m*\x1b[0m %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
+                    /* the game played last: a triangle (code page 437) instead of the star */
+                    const char sign = last ? (char)0x10 : fav ? '*' : ' ';
+                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%-43.43s%-4s", sign, shown, mark ? markText : "");
+                    else if (last || fav) setLine(11 + r, "\x1b[33m%c\x1b[0m %s%-43.43s\x1b[32m%s", sign, grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                     else setLine(11 + r, "  %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                 }
                 else if (r == 0 && listCount == 0)
