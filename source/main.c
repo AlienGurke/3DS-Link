@@ -2115,6 +2115,43 @@ static u8* arcRawBuffer(void)
     return g_arcRaw;
 }
 
+/* A read from an archive file. Should one big read fail (Omega Ruby's extdata: a 192 KB read
+   of filelist.txt fails with 0xD900458B, while other tools read the same file), the same range
+   is read again in smaller pieces: 64 KB, then 4 KB. The first failing piece is logged. */
+static Result arcReadAll(Handle file, u64 pos, u8* buf, u32 want)
+{
+    u32 got = 0;
+    Result r = FSFILE_Read(file, &got, pos, buf, want);
+    if (R_SUCCEEDED(r) && got == want) return 0;
+    static const u32 pieces[2] = { 0x10000, 0x1000 };
+    for (int p = 0; p < 2; p++)
+    {
+        if (pieces[p] >= want && p == 0) continue;
+        bool ok = true;
+        for (u32 off = 0; off < want && ok;)
+        {
+            u32 n = want - off > pieces[p] ? pieces[p] : want - off;
+            got = 0;
+            r = FSFILE_Read(file, &got, pos + off, buf + off, n);
+            if (R_FAILED(r) || got != n)
+            {
+                if (p == 1)
+                    playCheckLog("archive read: 0x%08lX at offset %llu (%lu bytes)", (unsigned long)r,
+                                 (unsigned long long)(pos + off), (unsigned long)n);
+                ok = false;
+            }
+            off += n;
+        }
+        if (ok)
+        {
+            playCheckLog("archive read: %lu bytes at %llu worked in %lu-byte pieces", (unsigned long)want,
+                         (unsigned long long)pos, (unsigned long)pieces[p]);
+            return 0;
+        }
+    }
+    return R_FAILED(r) ? r : (Result)0xFFFFFFFE;
+}
+
 /* size and FNV-1a 64 of the file `name` in the folder g_arcPath */
 static bool hashArcFile(FS_Archive arch, const u8* name, u64* outSize, u64* outHash)
 {
@@ -2134,9 +2171,8 @@ static bool hashArcFile(FS_Archive arch, const u8* name, u64* outSize, u64* outH
     for (u64 pos = 0; ok && pos < size;)
     {
         u32 want = size - pos > LINK_ARCZ_MAX_CHUNK ? LINK_ARCZ_MAX_CHUNK : (u32)(size - pos);
-        u32 got = 0;
-        if (R_FAILED(g_arcResult = FSFILE_Read(file, &got, pos, raw, want)) || got != want)
-        { if (R_SUCCEEDED(g_arcResult)) g_arcResult = (Result)0xFFFFFFFE; ok = false; break; }
+        u32 got = want;
+        if (R_FAILED(g_arcResult = arcReadAll(file, pos, raw, want))) { ok = false; break; }
         for (u32 i = 0; i < got; i++) hash = (hash ^ raw[i]) * LINK_FNV64_PRIME;
         pos += got;
     }
@@ -2825,8 +2861,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             for (u64 pos = 0; pos < size && st == LINK_OK;)
             {
                 u32 want = size - pos > LINK_ARCZ_MAX_CHUNK ? LINK_ARCZ_MAX_CHUNK : (u32)(size - pos);
-                u32 got = 0;
-                if (R_FAILED(FSFILE_Read(file, &got, pos, raw, want)) || got != want) { st = LINK_ERR_IO; break; }
+                u32 got = want;
+                if (R_FAILED(g_arcResult = arcReadAll(file, pos, raw, want))) { st = LINK_ERR_IO; break; }
                 for (u32 i = 0; i < got; i++) hash = (hash ^ raw[i]) * LINK_FNV64_PRIME;
                 pos += got;
             }
@@ -2839,8 +2875,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             u32 want = req.length < LINK_ARCZ_MAX_CHUNK ? req.length : LINK_ARCZ_MAX_CHUNK;
             if ((u64)req.offset >= size) want = 0;
             else if (req.offset + (u64)want > size) want = (u32)(size - req.offset);
-            u32 got = 0;
-            if (want && (R_FAILED(FSFILE_Read(file, &got, req.offset, raw, want)) || got != want)) st = LINK_ERR_IO;
+            if (want && R_FAILED(g_arcResult = arcReadAll(file, req.offset, raw, want))) st = LINK_ERR_IO;
             else
             {
                 LinkArcChunk c;
