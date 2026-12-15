@@ -1204,11 +1204,11 @@ static bool mvdRestartOnSession(Result* why)
     return r == MVD_STATUS_OK;
 }
 
-/* Switching 3D on and off quickly crashed the decoder service itself (mvd: data abort at
-   0x4, crash dump 15.12.) - restarts one right after the other. So at least 1 s between two
-   restarts: the picture waits a moment, the service gets its time. */
+/* A little time between two decoder restarts (3D switched on and off quickly). The crash of
+   15.12. came from restarts without Shutdown (see mvdRestartOnSession), not from their pace:
+   78 full restarts in one run went fine - so 200 ms is enough. */
 static u64 g_mvdLastRestart = 0;
-#define MVD_RESTART_GAP_MS 1000
+#define MVD_RESTART_GAP_MS 200
 
 static bool mvdResize(int h)
 {
