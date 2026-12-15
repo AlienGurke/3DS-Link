@@ -2129,45 +2129,45 @@ static u8* arcRawBuffer(void)
     return g_arcRaw;
 }
 
-/* A read from an archive file. Should one big read fail (Omega Ruby's extdata: a 192 KB read
-   of filelist.txt fails with 0xD900458B, while other tools read the same file), the same range
-   is read again in smaller pieces: 64 KB, then 4 KB. The first failing piece is logged. */
-static Result arcReadAll(Handle file, u64 pos, u8* buf, u32 want)
+/* A read from an archive file. Should one big read fail, the same range is read again in
+   4 KB pieces. Extdata only: a 4 KB piece the 3DS refuses with 0xD900458B (its check of the
+   data fails) reads as zeros. That is a part of a file the game created with a fixed size but
+   never wrote: Omega Ruby's extdata/filelist.txt is 236 KB, only its first 4 KB were ever
+   written (measured 15.12.; Checkpoint's copy of it has zeros there too). The game never reads
+   those parts. In a save (never zeros) such an error stays an error. */
+#define FS_UNWRITTEN_BLOCK ((Result)0xD900458B)
+static Result arcReadAll(Handle file, u64 pos, u8* buf, u32 want, bool extdata)
 {
     u32 got = 0;
     Result r = FSFILE_Read(file, &got, pos, buf, want);
     if (R_SUCCEEDED(r) && got == want) return 0;
-    static const u32 pieces[2] = { 0x10000, 0x1000 };
-    for (int p = 0; p < 2; p++)
+    u32 zeroed = 0;
+    for (u32 off = 0; off < want;)
     {
-        if (pieces[p] >= want && p == 0) continue;
-        bool ok = true;
-        for (u32 off = 0; off < want && ok;)
+        u32 n = want - off > 0x1000 ? 0x1000 : want - off;
+        got = 0;
+        r = FSFILE_Read(file, &got, pos + off, buf + off, n);
+        if (extdata && r == FS_UNWRITTEN_BLOCK)
         {
-            u32 n = want - off > pieces[p] ? pieces[p] : want - off;
-            got = 0;
-            r = FSFILE_Read(file, &got, pos + off, buf + off, n);
-            if (R_FAILED(r) || got != n)
-            {
-                if (p == 1)
-                    playCheckLog("archive read: 0x%08lX at offset %llu (%lu bytes)", (unsigned long)r,
-                                 (unsigned long long)(pos + off), (unsigned long)n);
-                ok = false;
-            }
-            off += n;
+            memset(buf + off, 0, n);
+            zeroed++;
         }
-        if (ok)
+        else if (R_FAILED(r) || got != n)
         {
-            playCheckLog("archive read: %lu bytes at %llu worked in %lu-byte pieces", (unsigned long)want,
-                         (unsigned long long)pos, (unsigned long)pieces[p]);
-            return 0;
+            playCheckLog("archive read: 0x%08lX at offset %llu (%lu bytes)\n", (unsigned long)r,
+                         (unsigned long long)(pos + off), (unsigned long)n);
+            return R_FAILED(r) ? r : (Result)0xFFFFFFFE;
         }
+        off += n;
     }
-    return R_FAILED(r) ? r : (Result)0xFFFFFFFE;
+    if (zeroed)
+        playCheckLog("archive read: %lu bytes at %llu - %lu never written 4 KB blocks read as zeros\n",
+                     (unsigned long)want, (unsigned long long)pos, (unsigned long)zeroed);
+    return 0;
 }
 
 /* size and FNV-1a 64 of the file `name` in the folder g_arcPath */
-static bool hashArcFile(FS_Archive arch, const u8* name, u64* outSize, u64* outHash)
+static bool hashArcFile(FS_Archive arch, const u8* name, u64* outSize, u64* outHash, bool extdata)
 {
     u8* raw = arcRawBuffer();
     if (!raw) return false;
@@ -2186,7 +2186,7 @@ static bool hashArcFile(FS_Archive arch, const u8* name, u64* outSize, u64* outH
     {
         u32 want = size - pos > LINK_ARCZ_MAX_CHUNK ? LINK_ARCZ_MAX_CHUNK : (u32)(size - pos);
         u32 got = want;
-        if (R_FAILED(g_arcResult = arcReadAll(file, pos, raw, want))) { ok = false; break; }
+        if (R_FAILED(g_arcResult = arcReadAll(file, pos, raw, want, extdata))) { ok = false; break; }
         for (u32 i = 0; i < got; i++) hash = (hash ^ raw[i]) * LINK_FNV64_PRIME;
         pos += got;
     }
@@ -2876,7 +2876,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             {
                 u32 want = size - pos > LINK_ARCZ_MAX_CHUNK ? LINK_ARCZ_MAX_CHUNK : (u32)(size - pos);
                 u32 got = want;
-                if (R_FAILED(g_arcResult = arcReadAll(file, pos, raw, want))) { st = LINK_ERR_IO; break; }
+                if (R_FAILED(g_arcResult = arcReadAll(file, pos, raw, want, req.archive == LINK_ARCHIVE_EXTDATA))) { st = LINK_ERR_IO; break; }
                 for (u32 i = 0; i < got; i++) hash = (hash ^ raw[i]) * LINK_FNV64_PRIME;
                 pos += got;
             }
@@ -2889,7 +2889,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             u32 want = req.length < LINK_ARCZ_MAX_CHUNK ? req.length : LINK_ARCZ_MAX_CHUNK;
             if ((u64)req.offset >= size) want = 0;
             else if (req.offset + (u64)want > size) want = (u32)(size - req.offset);
-            if (want && R_FAILED(g_arcResult = arcReadAll(file, req.offset, raw, want))) st = LINK_ERR_IO;
+            if (want && R_FAILED(g_arcResult = arcReadAll(file, req.offset, raw, want, req.archive == LINK_ARCHIVE_EXTDATA))) st = LINK_ERR_IO;
             else
             {
                 LinkArcChunk c;
@@ -3097,7 +3097,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 de.nameLen = (u8)nameLen;
                 u64 hash = 0;
                 u64 hsize = de.size;   /* (not the packed member itself: it may be unaligned) */
-                if (h->cmd == LINK_CMD_ARCLISTHASH && !de.isDir && !hashArcFile(arch, name, &hsize, &hash))
+                if (h->cmd == LINK_CMD_ARCLISTHASH && !de.isDir && !hashArcFile(arch, name, &hsize, &hash, req.archive == LINK_ARCHIVE_EXTDATA))
                 { st = LINK_ERR_IO; memcpy(failName, name, nameLen + 1); break; }
                 de.size = hsize;
                 size_t extra = h->cmd == LINK_CMD_ARCLISTHASH ? 8 : 0;
@@ -3118,7 +3118,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             size_t fl = strlen((const char*)failName);
             memcpy(g_outbuf, &g_arcResult, 4);
             memcpy(g_outbuf + 4, failName, fl);
-            playCheckLog("arclist: %s failed 0x%08lX at '%s'", h->cmd == LINK_CMD_ARCLISTHASH ? "hash" : "list",
+            playCheckLog("arclist: %s failed 0x%08lX at '%s'\n", h->cmd == LINK_CMD_ARCLISTHASH ? "hash" : "list",
                  (unsigned long)g_arcResult, (const char*)failName);
             return sendResponse(fd, h, st, g_outbuf, (uint32_t)(4 + fl));
         }
