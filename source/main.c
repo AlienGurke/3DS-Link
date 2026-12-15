@@ -3633,6 +3633,7 @@ static int g_listenErr = 0;
    socket anew (main loop -> server thread 0) */
 static volatile u32 g_lastPeerIp = 0;
 static volatile bool g_relisten = false;
+static volatile u64 g_lastAcceptAt = 0;   /* the last connection taken (osGetTime) */
 
 /* After waking: one small datagram to the PC that was connected last (its discard port). The
    3DS's network stack then looks up where that PC is right away - its answers to the PC's
@@ -3927,6 +3928,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     snprintf(g_peerName, sizeof(g_peerName), "%s", inet_ntoa(peer.sin_addr));
     GUNLOCK();
     g_lastPeerIp = peer.sin_addr.s_addr;
+    g_lastAcceptAt = osGetTime();
     int ci = -1;
     g_netHeard++;
     wakeStamp(&g_wakeTcpAt);
@@ -5833,7 +5835,30 @@ static void inputThread(void* arg)
                 snprintf(r.name, sizeof(r.name), "%s", isNew ? "New 3DS" : "3DS");
                 snprintf(r.console, sizeof(r.console), "%s", g_arcName);
                 sendto(g_udpFd, &r, sizeof(r), 0, (struct sockaddr*)&from, sizeof(from));
+                /* a PC looks for the 3DS because its connection does not get through: with nothing
+                   connected, the listening socket is made anew (15.12.: both PCs could not connect
+                   any more until the app was restarted, while datagrams still came in) */
+                static u64 lastRelisten = 0;
+                if (!g_connected[0] && !g_connected[1] && osGetTime() - lastRelisten > 10000)
+                {
+                    lastRelisten = osGetTime();
+                    g_relisten = true;
+                    playCheckLog("listen: a PC looks for the 3DS and nothing is connected - listening socket anew\n");
+                }
                 continue;
+            }
+                        if (msg[0] != LINK_UDP_HELLO && !g_connected[0] && !g_connected[1])
+            {
+                /* a PC's knock (it tries to connect and sends a datagram too): nothing connected
+                   for 20 s although it knocks - the listening socket anew, at most every 20 s */
+                static u64 lastKnockRelisten = 0;
+                u64 tk = osGetTime();
+                if (tk - g_lastAcceptAt > 20000 && tk - lastKnockRelisten > 20000)
+                {
+                    lastKnockRelisten = tk;
+                    g_relisten = true;
+                    playCheckLog("listen: a PC knocks and nothing was accepted for 20 s - listening socket anew\n");
+                }
             }
                         if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
             {
@@ -9342,6 +9367,13 @@ int main(int argc, char** argv)
                 }
                 else g_instWanted = true;          /* the installed games anew */
             }
+            if ((mk & KEY_A) && listCount > 0 && !g_connected[g_tab])
+            {
+                /* the emulator for this tab is not connected: that is the reason (whether the PC
+                   has the game cannot be known then) */
+                setStatusText(T(g_tab == 1 ? S_NEED_AZAHAR : S_NEED_MELONDS));
+                mk &= ~KEY_A;
+            }
             if ((mk & KEY_A) && listCount > 0 && g_tab == 1 && !g_lib[menuCursor].path)
             {
                 /* only on this 3DS: Azahar does not have it */
@@ -9776,6 +9808,13 @@ int main(int argc, char** argv)
                         GUNLOCK();
                         markText = " PC";
                     }
+                    if (last)
+                    {
+                        /* the game played last: a triangle in front of the name (code page 437);
+                           the star column stays as it is */
+                        size_t l = strlen(name);
+                        if (l + 2 < sizeof(name)) { memmove(name + 2, name, l + 1); name[0] = (char)0x10; name[1] = ' '; }
+                    }
                     size_t n = strlen(name);
                     const char* shown = name;
                     if (i == menuCursor && n > 43)
@@ -9786,10 +9825,8 @@ int main(int argc, char** argv)
                         int off = t < 6 ? 0 : t < 6 + steps ? t - 6 : steps;
                         shown = name + off;
                     }
-                    /* the game played last: a triangle (code page 437) instead of the star */
-                    const char sign = last ? (char)0x10 : fav ? '*' : ' ';
-                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%-43.43s%-4s", sign, shown, mark ? markText : "");
-                    else if (last || fav) setLine(11 + r, "\x1b[33m%c\x1b[0m %s%-43.43s\x1b[32m%s", sign, grey ? "\x1b[90m" : "", shown, mark ? markText : "");
+                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%-43.43s%-4s", fav ? '*' : ' ', shown, mark ? markText : "");
+                    else if (fav) setLine(11 + r, "\x1b[33m*\x1b[0m %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                     else setLine(11 + r, "  %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                 }
                 else if (r == 0 && listCount == 0)

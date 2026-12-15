@@ -50,7 +50,7 @@ X markiert als Favorit, Y lädt neu.
   ersten Start vom 3DS.
 - 3DS: die auf diesem 3DS installierten Spiele und die aus Azahars Spieleliste. „PC“ heißt: in
   Azahars Spieleliste, also startbar; grau: nur auf diesem 3DS.
-- Das zuletzt gespielte Spiel steht ganz oben (mit einem Dreieck), danach die Favoriten; bei den Favoriten und beim Rest jeweils zuerst, was am PC ist.
+- Das zuletzt gespielte Spiel steht ganz oben (mit einem Dreieck vor dem Namen; der Favoriten-Stern bleibt), danach die Favoriten; bei den Favoriten und beim Rest jeweils zuerst, was am PC ist.
 - Das laufende Spiel auswählen führt nur zurück ins Spiel – es wird nie neu gestartet.
 
 **Zuklappen:** Das Spiel pausiert (Einstellung am PC). Nach dem Aufklappen verbindet sich der
