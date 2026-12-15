@@ -1172,6 +1172,7 @@ static u32 g_mvdRestarts = 0, g_mvdReopens = 0;
    as mvdstdExit/mvdstdInit do. Initialize needs a work buffer; libctru's own one is not
    reachable, so ours (the same size) - libctru frees its own at quitting. */
 static u32* g_mvdWork = NULL;
+static bool g_mvdDown = false;   /* shut down and not taken up again: no more commands to it */
 #define MVD_WORK_SIZE (MVD_DEFAULT_WORKBUF_SIZE + 4096)
 static bool mvdRestartOnSession(Result* why)
 {
@@ -1185,11 +1186,24 @@ static bool mvdRestartOnSession(Result* why)
     if (g_mvdWork)
     {
         mvdCmd(IPC_MakeHeader(0x2, 0, 0), 0, 0, 0, 0);   /* Shutdown */
-        r = mvdCmd(IPC_MakeHeader(0x1, 2, 2), (u32)osConvertOldLINEARMemToNew(g_mvdWork),
-                   MVD_WORK_SIZE, IPC_Desc_SharedHandles(1), CUR_PROCESS_HANDLE);   /* Initialize */
+        /* a fresh work buffer as libctru's own (it clears it before Initialize too) */
+        memset(g_mvdWork, 0, MVD_WORK_SIZE);
+        GSPGPU_FlushDataCache(g_mvdWork, MVD_WORK_SIZE);
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (attempt) svcSleepThread(50000000LL);
+            r = mvdCmd(IPC_MakeHeader(0x1, 2, 2), (u32)osConvertOldLINEARMemToNew(g_mvdWork),
+                       MVD_WORK_SIZE, IPC_Desc_SharedHandles(1), CUR_PROCESS_HANDLE);   /* Initialize */
+            if (R_SUCCEEDED(r)) break;
+        }
         if (R_FAILED(r))
         {
-            playCheckLog("video: decoder Initialize refused (%08lX)\n", (unsigned long)r);
+            /* shut down and not up again: nothing more is sent to it (commands to a decoder that
+               is not set up are what crashed the service before); no H.264 picture until the app
+               is started again */
+            playCheckLog("video: decoder Initialize refused twice (%08lX) - no H.264 until the app is started again\n",
+                         (unsigned long)r);
+            g_mvdDown = true;
             *why = r;
             return false;
         }
@@ -1226,6 +1240,11 @@ static bool mvdResize(int h)
     {
         g_mvdRestarts++;
         playCheckLog("video: decoder restarted on its session for %d lines (%lu. time)\n", h, (unsigned long)g_mvdRestarts);
+    }
+    else if (g_mvdDown)
+    {
+        g_mvdReady = false;   /* (and at quitting nothing is sent to it either) */
+        return false;
     }
     else
     {
@@ -1297,6 +1316,7 @@ static char g_eventSave[LINK_MAX_PATH];
 static char* g_favs[MAX_FAVS];
 static int g_favCount = 0;
 static char g_lastGame[256] = "";   /* file name of the last launched game */
+static int g_resortLists = 0;  /* (main thread) a game was started: 1 the DS list, 2 the 3DS list sorted again */
 
 /* games that are completely on the PC already (sent by melonDS, guarded by g_lock) */
 #define MAX_ONPC 512
@@ -1371,6 +1391,9 @@ static void saveFavsPending(void)
     if (!text) return;
     /* written next to it and swapped only when complete, like the settings: a power-off while
        writing never leaves the list half written */
+    struct stat fst;
+    if (stat(FAVS_PATH, &fst) != 0 && stat(FAVS_PATH ".new", &fst) == 0)
+        rename(FAVS_PATH ".new", FAVS_PATH);   /* the last swap did not finish: that copy first */
     FILE* f = fopen(FAVS_PATH ".new", "w");
     if (f)
     {
@@ -1530,6 +1553,7 @@ static void requestLaunch(int idx)
     g_haveEvent = 1u << 0;
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", base);
     snprintf(g_lastGame, sizeof(g_lastGame), "%s", name);
+    g_resortLists |= 1;   /* the game played last goes to the top (main loop) */
     snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(false));
     GUNLOCK();
 
@@ -1856,6 +1880,7 @@ static void requestLaunchLib(int idx)
     g_haveEvent = 1u << 1;
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", g->name);
     libFavKey(g, g_lastLib, sizeof(g_lastLib));
+    g_resortLists |= 2;
     snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(true));
     GUNLOCK();
     g_gameStarted = true;
@@ -2198,7 +2223,9 @@ static Result arcReadAll(Handle file, u64 pos, u8* buf, u32 want, bool extdata)
     u32 zeroed = 0;
     for (u32 off = 0; off < want;)
     {
-        u32 n = want - off > 0x1000 ? 0x1000 : want - off;
+        /* the 3DS's own 4 KB blocks: a piece never spans two of them */
+        u32 n = 0x1000 - (u32)((pos + off) & 0xFFF);
+        if (n > want - off) n = want - off;
         got = 0;
         r = FSFILE_Read(file, &got, pos + off, buf + off, n);
         if (extdata && r == FS_UNWRITTEN_BLOCK)
@@ -3633,7 +3660,7 @@ static int g_listenErr = 0;
    socket anew (main loop -> server thread 0) */
 static volatile u32 g_lastPeerIp = 0;
 static volatile bool g_relisten = false;
-static volatile u64 g_lastAcceptAt = 0;   /* the last connection taken (osGetTime) */
+static volatile u32 g_lastAcceptAt = 0;   /* the last connection taken (low 32 bits of osGetTime; 32 bits: read whole by other threads) */
 
 /* After waking: one small datagram to the PC that was connected last (its discard port). The
    3DS's network stack then looks up where that PC is right away - its answers to the PC's
@@ -3847,6 +3874,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         gen = *genp = g_sockGen;
         if (slot == 0)   /* one of them opens the listening socket anew */
         {
+            g_relisten = false;   /* (a request from before: this socket is new anyway) */
             u64 now = osGetTime();
             reopenAt = now;
             g_socWhat[who] = "listening socket";
@@ -3928,7 +3956,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     snprintf(g_peerName, sizeof(g_peerName), "%s", inet_ntoa(peer.sin_addr));
     GUNLOCK();
     g_lastPeerIp = peer.sin_addr.s_addr;
-    g_lastAcceptAt = osGetTime();
+    g_lastAcceptAt = (u32)osGetTime();
     int ci = -1;
     g_netHeard++;
     wakeStamp(&g_wakeTcpAt);
@@ -5810,7 +5838,7 @@ static void inputThread(void* arg)
         /* HELO from the PC (keep-alive, once a second): checking every 50 ms
            is plenty and keeps the socket service free for the transfers */
         if (pass && !g_bulkActive && ++heloCheck >= 48)   /* every ~48 ms (loop: 1 ms) */
-        for (heloCheck = 0;;)
+        for (int drained = heloCheck = 0; drained < 32; drained++)   /* (at most 32 a round) */
         {
             uint32_t msg[2] = { 0, 0 };
             struct sockaddr_in from;
@@ -5822,8 +5850,11 @@ static void inputThread(void* arg)
                connection counts) */
             lastUdpIn = osGetTime();
             wakeStamp(&g_wakeUdpAt);
+            static u64 lastHere = 0;
+            if (n == 8 && msg[0] == LINK_UDP_FIND && (s64)(osGetTime() - lastHere) < 100) continue;   /* (one answer per 100 ms) */
             if (n == 8 && msg[0] == LINK_UDP_FIND)
             {
+                lastHere = osGetTime();
                 /* a PC looking for this 3DS (its saved address did not answer): say where */
                 LinkFindReply r;
                 memset(&r, 0, sizeof(r));
@@ -5839,26 +5870,15 @@ static void inputThread(void* arg)
                    connected, the listening socket is made anew (15.12.: both PCs could not connect
                    any more until the app was restarted, while datagrams still came in) */
                 static u64 lastRelisten = 0;
-                if (!g_connected[0] && !g_connected[1] && osGetTime() - lastRelisten > 10000)
+                const u64 tf = osGetTime();
+                const s32 sinceAccept = (s32)((u32)tf - g_lastAcceptAt);
+                if (!g_connected[0] && !g_connected[1] && sinceAccept > 20000 && (s64)(tf - lastRelisten) > 10000)
                 {
-                    lastRelisten = osGetTime();
+                    lastRelisten = tf;
                     g_relisten = true;
                     playCheckLog("listen: a PC looks for the 3DS and nothing is connected - listening socket anew\n");
                 }
                 continue;
-            }
-                        if (msg[0] != LINK_UDP_HELLO && !g_connected[0] && !g_connected[1])
-            {
-                /* a PC's knock (it tries to connect and sends a datagram too): nothing connected
-                   for 20 s although it knocks - the listening socket anew, at most every 20 s */
-                static u64 lastKnockRelisten = 0;
-                u64 tk = osGetTime();
-                if (tk - g_lastAcceptAt > 20000 && tk - lastKnockRelisten > 20000)
-                {
-                    lastKnockRelisten = tk;
-                    g_relisten = true;
-                    playCheckLog("listen: a PC knocks and nothing was accepted for 20 s - listening socket anew\n");
-                }
             }
                         if ((n == 4 || n == 8) && msg[0] == LINK_UDP_HELLO)
             {
@@ -6552,6 +6572,12 @@ static void saveConfigNow(void)
    time jump in them) are still there */
 static void saveConfigLocked(void)
 {
+    /* (the last games: copied under the lock - the main thread sets them) */
+    static char lastGame[sizeof(g_lastGame)], lastLib[sizeof(g_lastLib)];
+    GLOCK();
+    memcpy(lastGame, g_lastGame, sizeof(lastGame));
+    memcpy(lastLib, g_lastLib, sizeof(lastLib));
+    GUNLOCK();
     FILE* f = fopen(CONFIG_PATH ".new", "w");
     if (!f) return;
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
@@ -6576,8 +6602,8 @@ static void saveConfigLocked(void)
     fprintf(f, "lang=%d\n", g_lang);
     fprintf(f, "client=%d\n", (int)g_client);
     fprintf(f, "romdir=%s\n", g_romDir);
-    if (g_lastGame[0]) fprintf(f, "last=%s\n", g_lastGame);
-    if (g_lastLib[0]) fprintf(f, "last3ds=%s\n", g_lastLib);
+    if (lastGame[0]) fprintf(f, "last=%s\n", lastGame);
+    if (lastLib[0]) fprintf(f, "last3ds=%s\n", lastLib);
     bool ok = fflush(f) == 0 && !ferror(f);
     ok = fclose(f) == 0 && ok;
     if (!ok) { remove(CONFIG_PATH ".new"); return; }
@@ -8335,6 +8361,15 @@ int main(int argc, char** argv)
                 int i = keep[0] ? findGame(keep) : -1;
                 if (i >= 0) { if (g_tab == 0) menuCursor = i; else tabCursor[0] = i; }
             }
+        }
+        /* a game was started: the one played last goes to the top of its list, the cursor
+           with it (the list shows it first next time) */
+        if (g_resortLists)
+        {
+            const int which = g_resortLists;
+            g_resortLists = 0;
+            if ((which & 1) && g_gameCount > 0) { sortGames(); if (g_tab == 0) menuCursor = 0; else tabCursor[0] = 0; }
+            if ((which & 2) && g_libCount > 0) { qsort(g_lib, g_libCount, sizeof(LibGame), cmpLib); if (g_tab == 1) menuCursor = 0; else tabCursor[1] = 0; }
         }
         int listCount = g_tab == 1 ? g_libCount : g_gameCount;
 
