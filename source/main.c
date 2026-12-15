@@ -1180,9 +1180,23 @@ static bool mvdRestartOnSession(Result* why)
     return r == MVD_STATUS_OK;
 }
 
+/* Switching 3D on and off quickly crashed the decoder service itself (mvd: data abort at
+   0x4, crash dump 15.12.) - restarts one right after the other. So at least 1 s between two
+   restarts: the picture waits a moment, the service gets its time. */
+static u64 g_mvdLastRestart = 0;
+#define MVD_RESTART_GAP_MS 1000
+
 static bool mvdResize(int h)
 {
     if (!g_mvdReady || h == g_mvdHeight) return g_mvdReady;
+    u64 since = osGetTime() - g_mvdLastRestart;
+    if (g_mvdLastRestart && since < MVD_RESTART_GAP_MS)
+    {
+        playCheckLog("video: decoder restart waits %llu ms (the last one was just now)\n",
+                     (unsigned long long)(MVD_RESTART_GAP_MS - since));
+        svcSleepThread((s64)(MVD_RESTART_GAP_MS - since) * 1000000LL);
+    }
+    g_mvdLastRestart = osGetTime();
     Result why = 0;
     if (mvdRestartOnSession(&why))
     {
