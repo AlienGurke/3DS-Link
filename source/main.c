@@ -1725,6 +1725,9 @@ static void markInstalled(void)
         g->on3ds = false;
         for (int j = 0; j < n; j++)
             if (g->tid == ids[j]) { g->on3ds = true; break; }
+        /* installed here too: the name as the HOME Menu shows it (the 3DS's language) */
+        for (int k = 0; k < ng; k++)
+            if (games[k].tid == g->tid && games[k].name[0]) { g->name = games[k].name; break; }
     }
     for (int k = 0; k < ng && g_libCount < MAX_LIB; k++)
     {
@@ -2125,14 +2128,15 @@ static bool hashArcFile(FS_Archive arch, const u8* name, u64* outSize, u64* outH
     if (m <= 0) return false;
     path[n + (size_t)m] = 0;
     Handle file;
-    if (R_FAILED(FSUSER_OpenFile(&file, arch, fsMakePath(PATH_UTF16, path), FS_OPEN_READ, 0))) return false;
+    if (R_FAILED(g_arcResult = FSUSER_OpenFile(&file, arch, fsMakePath(PATH_UTF16, path), FS_OPEN_READ, 0))) return false;
     u64 size = 0, hash = LINK_FNV64_INIT;
-    bool ok = R_SUCCEEDED(FSFILE_GetSize(file, &size));
+    bool ok = R_SUCCEEDED(g_arcResult = FSFILE_GetSize(file, &size));
     for (u64 pos = 0; ok && pos < size;)
     {
         u32 want = size - pos > LINK_ARCZ_MAX_CHUNK ? LINK_ARCZ_MAX_CHUNK : (u32)(size - pos);
         u32 got = 0;
-        if (R_FAILED(FSFILE_Read(file, &got, pos, raw, want)) || got != want) { ok = false; break; }
+        if (R_FAILED(g_arcResult = FSFILE_Read(file, &got, pos, raw, want)) || got != want)
+        { if (R_SUCCEEDED(g_arcResult)) g_arcResult = (Result)0xFFFFFFFE; ok = false; break; }
         for (u32 i = 0; i < got; i++) hash = (hash ^ raw[i]) * LINK_FNV64_PRIME;
         pos += got;
     }
@@ -3023,12 +3027,14 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             return sendResponse(fd, h, LINK_ERR_NOTFOUND, &g_arcResult, sizeof(g_arcResult));
         }
         static FS_DirectoryEntry entries[8];   /* big (0x228 each): not on the thread stack */
+        static u8 failName[256];
+        failName[0] = 0;
         size_t used = 0;
         uint16_t st = LINK_OK;
         for (;;)
         {
             u32 n = 0;
-            if (R_FAILED(FSDIR_Read(dir, &n, 8, entries))) { st = LINK_ERR_IO; break; }
+            if (R_FAILED(g_arcResult = FSDIR_Read(dir, &n, 8, entries))) { st = LINK_ERR_IO; break; }
             if (n == 0) break;
             for (u32 i = 0; i < n; i++)
             {
@@ -3043,10 +3049,11 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 u64 hash = 0;
                 u64 hsize = de.size;   /* (not the packed member itself: it may be unaligned) */
                 if (h->cmd == LINK_CMD_ARCLISTHASH && !de.isDir && !hashArcFile(arch, name, &hsize, &hash))
-                { st = LINK_ERR_IO; break; }
+                { st = LINK_ERR_IO; memcpy(failName, name, nameLen + 1); break; }
                 de.size = hsize;
                 size_t extra = h->cmd == LINK_CMD_ARCLISTHASH ? 8 : 0;
-                if (used + sizeof(de) + nameLen + extra > LINK_MAX_PAYLOAD) { st = LINK_ERR_IO; break; }
+                if (used + sizeof(de) + nameLen + extra > LINK_MAX_PAYLOAD)
+                { st = LINK_ERR_IO; g_arcResult = (Result)0xFFFFFFFD; break; }
                 memcpy(g_outbuf + used, &de, sizeof(de));
                 memcpy(g_outbuf + used + sizeof(de), name, nameLen);
                 if (extra) memcpy(g_outbuf + used + sizeof(de) + nameLen, &hash, 8);
@@ -3056,7 +3063,17 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         }
         FSDIR_Close(dir);
         (void)arch;   /* stays open for the next request */
-        return sendResponse(fd, h, st, g_outbuf, st == LINK_OK ? (uint32_t)used : 0);
+        if (st != LINK_OK)
+        {
+            /* why, for the PC's message: the result code and the file it failed on */
+            size_t fl = strlen((const char*)failName);
+            memcpy(g_outbuf, &g_arcResult, 4);
+            memcpy(g_outbuf + 4, failName, fl);
+            playCheckLog("arclist: %s failed 0x%08lX at '%s'", h->cmd == LINK_CMD_ARCLISTHASH ? "hash" : "list",
+                 (unsigned long)g_arcResult, (const char*)failName);
+            return sendResponse(fd, h, st, g_outbuf, (uint32_t)(4 + fl));
+        }
+        return sendResponse(fd, h, st, g_outbuf, (uint32_t)used);
     }
 
     case LINK_CMD_TITLES:
