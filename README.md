@@ -92,7 +92,7 @@ und beim Zuklappen wie bei einem Spiel auf dem 3DS. Ist es aus, hält der PC die
 | Datei | Inhalt |
 |---|---|
 | `sd:/3ds/3DS-Link.cfg` | Einstellungen |
-| `sd:/3ds/3DS-Link-favoriten.txt` | Favoriten |
+| `sd:/3ds/3DS-Link/favourites.txt` | Favoriten |
 | `sd:/3ds/3DS-Link/titles.txt` | Namen der installierten Spiele (damit die 3DS-Liste sofort da ist) |
 | `sd:/3ds/3DS-Link/Language/*.txt` | Texte zum Anpassen (eine neue Datei erscheint als weitere Sprache) |
 | `sd:/3ds/3DS-Link/activity/` | Spielzeit-Archiv (eigene Daten und Kopien der PCs) |

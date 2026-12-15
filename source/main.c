@@ -1292,7 +1292,7 @@ static char g_eventRom[LINK_MAX_PATH];
 static char g_eventSave[LINK_MAX_PATH];
 
 /* favourites: one file name per line in FAVS_PATH */
-#define FAVS_PATH "sdmc:/3ds/3DS-Link-favoriten.txt"
+#define FAVS_PATH "sdmc:/3ds/3DS-Link/favourites.txt"   /* (until 15.12.: 3ds/3DS-Link-favoriten.txt) */
 #define MAX_FAVS 128
 static char* g_favs[MAX_FAVS];
 static int g_favCount = 0;
@@ -1344,6 +1344,7 @@ static bool isFav(const char* name)
 static void loadFavs(void)
 {
     FILE* f = fopen(FAVS_PATH, "r");
+    if (!f) f = fopen(FAVS_PATH ".new", "r");   /* the app stopped between the two steps below */
     if (!f) return;
     char line[300];
     while (g_favCount < MAX_FAVS && fgets(line, sizeof(line), f))
@@ -1368,11 +1369,20 @@ static void saveFavsPending(void)
     g_favsPending = NULL;
     LightLock_Unlock(&g_favsLock);
     if (!text) return;
-    FILE* f = fopen(FAVS_PATH, "w");
+    /* written next to it and swapped only when complete, like the settings: a power-off while
+       writing never leaves the list half written */
+    FILE* f = fopen(FAVS_PATH ".new", "w");
     if (f)
     {
-        fputs(text, f);
-        fclose(f);
+        bool ok = fputs(text, f) >= 0;
+        ok = fflush(f) == 0 && !ferror(f) && ok;
+        ok = fclose(f) == 0 && ok;
+        if (ok)
+        {
+            remove(FAVS_PATH);   /* (rename does not replace a file on the SD card) */
+            rename(FAVS_PATH ".new", FAVS_PATH);
+        }
+        else remove(FAVS_PATH ".new");
     }
     free(text);
 }
@@ -6082,12 +6092,13 @@ static void setLine(int row, const char* fmt, ...)
    (renamed - nothing copied or deleted; already there under the new name: left alone) */
 static void moveOldFiles(void)
 {
-    static const char* const from[] = { "sdmc:/3ds/melonDS-Link.cfg", "sdmc:/3ds/melonDS-Link-favoriten.txt",
+    static const char* const from[] = { "sdmc:/3ds/melonDS-Link.cfg", "sdmc:/3ds/3DS-Link-favoriten.txt",
+                                         "sdmc:/3ds/melonDS-Link-favoriten.txt",
                                          "sdmc:/3ds/melonDS-Link/Language" };
-    static const char* const to[] = { "sdmc:/3ds/3DS-Link.cfg", "sdmc:/3ds/3DS-Link-favoriten.txt",
+    static const char* const to[] = { "sdmc:/3ds/3DS-Link.cfg", FAVS_PATH, FAVS_PATH,
                                       "sdmc:/3ds/3DS-Link/Language" };
     mkdir("sdmc:/3ds/3DS-Link", 0777);
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
     {
         struct stat st;
         if (stat(from[i], &st) == 0 && stat(to[i], &st) != 0) rename(from[i], to[i]);
