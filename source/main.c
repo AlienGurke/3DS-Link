@@ -1166,14 +1166,38 @@ static Result mvdFrameRendering(s8 type)
     return R_FAILED(r) ? r : (Result)cmdbuf[1];
 }
 static u32 g_mvdRestarts = 0, g_mvdReopens = 0;
+/* Restarts without Shutdown/Initialize crashed the decoder service after 10-12 of them in one
+   run (3D on/off, crash dumps 4-6 of 15.12.: mvd data abort at 0x4 - with 1 s between the
+   restarts too). So a restart is the full one: Shutdown and Initialize on the same session,
+   as mvdstdExit/mvdstdInit do. Initialize needs a work buffer; libctru's own one is not
+   reachable, so ours (the same size) - libctru frees its own at quitting. */
+static u32* g_mvdWork = NULL;
+#define MVD_WORK_SIZE (MVD_DEFAULT_WORKBUF_SIZE + 4096)
 static bool mvdRestartOnSession(Result* why)
 {
     Result r = MVD_STATUS_BUSY;
     for (int i = 0; i < 2000 && r == MVD_STATUS_BUSY; i++) r = mvdFrameRendering(1);
-    mvdCmd(IPC_MakeHeader(0x1C, 0, 0), 0, 0, 0, 0);   /* (as mvdstdExit, without Shutdown) */
+    mvdCmd(IPC_MakeHeader(0x1C, 0, 0), 0, 0, 0, 0);   /* (as mvdstdExit) */
     mvdCmd(IPC_MakeHeader(0x19, 0, 0), 0, 0, 0, 0);
     mvdCmd(IPC_MakeHeader(0x7, 0, 0), 0, 0, 0, 0);
-    r = mvdCmd(IPC_MakeHeader(0x5, 4, 0), 0, 0, 0, 0); /* (as mvdstdInit, without Initialize) */
+    if (!g_mvdWork && linearSpaceFree() > MVD_WORK_SIZE + 4u * 1024u * 1024u)
+        g_mvdWork = (u32*)linearAlloc(MVD_WORK_SIZE);
+    if (g_mvdWork)
+    {
+        mvdCmd(IPC_MakeHeader(0x2, 0, 0), 0, 0, 0, 0);   /* Shutdown */
+        r = mvdCmd(IPC_MakeHeader(0x1, 2, 2), (u32)osConvertOldLINEARMemToNew(g_mvdWork),
+                   MVD_WORK_SIZE, IPC_Desc_SharedHandles(1), CUR_PROCESS_HANDLE);   /* Initialize */
+        if (R_FAILED(r))
+        {
+            playCheckLog("video: decoder Initialize refused (%08lX)\n", (unsigned long)r);
+            *why = r;
+            return false;
+        }
+    }
+    else
+        playCheckLog("video: no linear memory for a decoder work buffer (%lu free) - restart without Shutdown\n",
+                     (unsigned long)linearSpaceFree());
+    r = mvdCmd(IPC_MakeHeader(0x5, 4, 0), 0, 0, 0, 0); /* (as mvdstdInit) */
     if (r == MVD_STATUS_OK) r = mvdCmd(IPC_MakeHeader(0x18, 0, 0), 0, 0, 0, 0);
     if (r == MVD_STATUS_OK) r = mvdCmd(IPC_MakeHeader(0x1B, 1, 0), 1, 0, 0, 0);
     *why = r;
@@ -9844,6 +9868,7 @@ int main(int argc, char** argv)
         exitStep("sockets left to the system (a thread is still in the socket service)");
     }
     if (g_mvdReady) mvdstdExit();   /* (the video thread has ended) */
+    if (g_mvdWork) { linearFree(g_mvdWork); g_mvdWork = NULL; }   /* (after Shutdown) */
     if (inpEnded) irrstExit();      /* (the input thread has ended) */
     setTopBacklight(true);   /* (before the screen light service goes with the others) */
     setBottomBacklight(true);
