@@ -3965,7 +3965,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     snprintf(g_peerName, sizeof(g_peerName), "%s", inet_ntoa(peer.sin_addr));
     GUNLOCK();
     g_lastPeerIp = peer.sin_addr.s_addr;
-    g_lastAcceptAt = (u32)osGetTime();
+    g_lastAcceptAt = (u32)osGetTime() | 1;   /* (never 0: 0 means none yet) */
     int ci = -1;
     g_netHeard++;
     wakeStamp(&g_wakeTcpAt);
@@ -5880,8 +5880,10 @@ static void inputThread(void* arg)
                    any more until the app was restarted, while datagrams still came in) */
                 static u64 lastRelisten = 0;
                 const u64 tf = osGetTime();
-                const s32 sinceAccept = (s32)((u32)tf - g_lastAcceptAt);
-                if (!g_connected[0] && !g_connected[1] && sinceAccept > 20000 && (s64)(tf - lastRelisten) > 10000)
+                /* (none accepted yet in this run: 0 - the difference to it would be meaningless) */
+                const u32 acceptedAt = g_lastAcceptAt;
+                const bool longAgo = acceptedAt == 0 || (s32)((u32)tf - acceptedAt) > 20000;
+                if (!g_connected[0] && !g_connected[1] && longAgo && (s64)(tf - lastRelisten) > 10000)
                 {
                     lastRelisten = tf;
                     g_relisten = true;
