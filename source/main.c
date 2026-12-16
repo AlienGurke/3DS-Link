@@ -9854,22 +9854,24 @@ int main(int argc, char** argv)
                         GUNLOCK();
                         markText = " PC";
                     }
-                    /* fixed columns for every row: cursor, star, triangle (the game played last,
-                       code page 437), a space, the name - so all names start in the same column and
-                       the triangle stays when a long name scrolls */
+                    /* fixed columns for every row: cursor or the triangle of the game played last
+                       (code page 437; the selected row is white anyway), star, a space, the name -
+                       all names start in the same column and the triangle stays when a long name
+                       scrolls */
                     size_t n = strlen(name);
                     const char* shown = name;
-                    if (i == menuCursor && n > 41)
+                    if (i == menuCursor && n > 42)
                     {
                         /* too long: the selected name scrolls (pauses at both ends) */
-                        int steps = (int)(n - 41);
+                        int steps = (int)(n - 42);
                         int t = (int)((osGetTime() / 200) % (u64)(steps + 12));
                         int off = t < 6 ? 0 : t < 6 + steps ? t - 6 : steps;
                         shown = name + off;
                     }
-                    const char star = fav ? '*' : ' ', tri = last ? (char)0x10 : ' ';
-                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%c %-41.41s%-4s", star, tri, shown, mark ? markText : "");
-                    else setLine(11 + r, " \x1b[33m%c%c\x1b[0m %s%-41.41s\x1b[32m%s", star, tri, grey ? "\x1b[90m" : "", shown, mark ? markText : "");
+                    const char star = fav ? '*' : ' ';
+                    const char lead = last ? (char)0x10 : i == menuCursor ? '>' : ' ';
+                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m%c%c %-42.42s%-4s", lead, star, shown, mark ? markText : "");
+                    else setLine(11 + r, "%c\x1b[33m%c\x1b[0m %s%-42.42s\x1b[32m%s", lead, star, grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                 }
                 else if (r == 0 && listCount == 0)
                     setLine(11 + r, "\x1b[31m  %s", T(g_tab == 1 ? S_NO_LIB : S_NO_GAMES));
