@@ -450,12 +450,21 @@ static const char* startingText(bool azahar)
 }
 
 /* text from melonDS arrives as UTF-8 */
+/* the status line; s is UTF-8 (from the PC) */
 static void setStatusText(const char* s)
 {
     char c[128];
     utf8ToCp437(c, sizeof(c), s);
     GLOCK();
     snprintf(g_statusText, sizeof(g_statusText), "%s", c);
+    GUNLOCK();
+}
+/* the same for a text of this app (T(...): already converted - converting it again made the
+   umlauts "?") */
+static void setStatusTextLocal(const char* s)
+{
+    GLOCK();
+    snprintf(g_statusText, sizeof(g_statusText), "%s", s);
     GUNLOCK();
 }
 
@@ -9406,13 +9415,13 @@ int main(int argc, char** argv)
             {
                 /* the emulator for this tab is not connected: that is the reason (whether the PC
                    has the game cannot be known then) */
-                setStatusText(T(g_tab == 1 ? S_NEED_AZAHAR : S_NEED_MELONDS));
+                setStatusTextLocal(T(g_tab == 1 ? S_NEED_AZAHAR : S_NEED_MELONDS));
                 mk &= ~KEY_A;
             }
             if ((mk & KEY_A) && listCount > 0 && g_tab == 1 && !g_lib[menuCursor].path)
             {
                 /* only on this 3DS: Azahar does not have it */
-                setStatusText(T(S_ONLY_3DS));
+                setStatusTextLocal(T(S_ONLY_3DS));
                 mk &= ~KEY_A;
             }
             if ((mk & KEY_A) && listCount > 0)
@@ -9843,26 +9852,22 @@ int main(int argc, char** argv)
                         GUNLOCK();
                         markText = " PC";
                     }
-                    if (last)
-                    {
-                        /* the game played last: a triangle in front of the name (code page 437);
-                           the star column stays as it is */
-                        size_t l = strlen(name);
-                        if (l + 2 < sizeof(name)) { memmove(name + 2, name, l + 1); name[0] = (char)0x10; name[1] = ' '; }
-                    }
+                    /* fixed columns for every row: cursor, star, triangle (the game played last,
+                       code page 437), a space, the name - so all names start in the same column and
+                       the triangle stays when a long name scrolls */
                     size_t n = strlen(name);
                     const char* shown = name;
-                    if (i == menuCursor && n > 43)
+                    if (i == menuCursor && n > 41)
                     {
                         /* too long: the selected name scrolls (pauses at both ends) */
-                        int steps = (int)(n - 43);
+                        int steps = (int)(n - 41);
                         int t = (int)((osGetTime() / 200) % (u64)(steps + 12));
                         int off = t < 6 ? 0 : t < 6 + steps ? t - 6 : steps;
                         shown = name + off;
                     }
-                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%-43.43s%-4s", fav ? '*' : ' ', shown, mark ? markText : "");
-                    else if (fav) setLine(11 + r, "\x1b[33m*\x1b[0m %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
-                    else setLine(11 + r, "  %s%-43.43s\x1b[32m%s", grey ? "\x1b[90m" : "", shown, mark ? markText : "");
+                    const char star = fav ? '*' : ' ', tri = last ? (char)0x10 : ' ';
+                    if (i == menuCursor) setLine(11 + r, "\x1b[47;30m>%c%c %-41.41s%-4s", star, tri, shown, mark ? markText : "");
+                    else setLine(11 + r, " \x1b[33m%c%c\x1b[0m %s%-41.41s\x1b[32m%s", star, tri, grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                 }
                 else if (r == 0 && listCount == 0)
                     setLine(11 + r, "\x1b[31m  %s", T(g_tab == 1 ? S_NO_LIB : S_NO_GAMES));
