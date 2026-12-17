@@ -1721,25 +1721,44 @@ static void readInstalled(void)
     if (!cacheRead)
     {
         cacheRead = true;
-        FILE* f = fopen("sdmc:/3ds/3DS-Link/titles.txt", "r");
+        /* read first, then taken in under the lock (the SD may be slow - the main loop waits
+           for the lock) */
+        FILE* f = fopen("sdmc:/3ds/3DS-Link/titles.txt", "rb");
+        char* text = NULL;
         if (f)
         {
-            char line[160];
+            fseek(f, 0, SEEK_END);
+            long len = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (len > 0 && len < 512 * 1024 && (text = (char*)malloc((size_t)len + 1)) != NULL)
+                text[fread(text, 1, (size_t)len, f)] = 0;
+            fclose(f);
+        }
+        if (text)
+        {
             GLOCK();
-            while (fgets(line, sizeof(line), f) && g_instGameCount < MAX_INSTGAMES)
+            char* line = text;
+            while (line && *line && g_instGameCount < MAX_INSTGAMES)
             {
+                char* next = strchr(line, '\n');
+                if (next) *next++ = 0;
                 char* t = strchr(line, '\t');
-                if (!t) continue;
-                *t++ = 0;
-                t[strcspn(t, "\r\n")] = 0;
-                if (!*t) continue;
-                InstGame* g = &g_instGames[g_instGameCount++];
-                g->tid = strtoull(line, NULL, 16);
-                g->media = MEDIATYPE_SD;
-                snprintf(g->name, sizeof(g->name), "%s", t);
+                if (t)
+                {
+                    *t++ = 0;
+                    t[strcspn(t, "\r\n")] = 0;
+                    if (*t)
+                    {
+                        InstGame* g = &g_instGames[g_instGameCount++];
+                        g->tid = strtoull(line, NULL, 16);
+                        g->media = MEDIATYPE_SD;
+                        snprintf(g->name, sizeof(g->name), "%s", t);
+                    }
+                }
+                line = next;
             }
             GUNLOCK();
-            fclose(f);
+            free(text);
         }
     }
     int ng = 0;
@@ -2116,6 +2135,14 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
     Thread rd = NULL;
     if (isNew) rd = threadCreate(streamReader, NULL, 0x10000, prio, 2, false);
     if (!rd) rd = threadCreate(streamReader, NULL, 0x10000, prio, -2, false);
+    if (!rd)
+    {
+        /* no reader (no memory for its stack): the stream would wait forever - the PC tries again */
+        if (blocking) setBlocking(fd, false);
+        g_bulkActive = false;
+        fclose(f);
+        return false;
+    }
 
     bool ok = true;
     u64 sent = 0, wire = 0;
@@ -2314,6 +2341,8 @@ static bool openLinkArchive(const LinkArchiveReq* req, FS_Archive* arch)
         g_arcKey.lowId == req->lowId && g_arcKey.highId == req->highId)
     {
         *arch = g_arcHandle;
+        g_arcUser = g_cmdSlot;   /* (the emulator may have connected again: its new slot owns it,
+                                    the old slot's end must not drop the unfinished write) */
         return true;
     }
     closeLinkArchive();
@@ -3026,7 +3055,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         memcpy(&req, payload, sizeof(req));
         if (req.archive.archive != LINK_ARCHIVE_USER_SAVEDATA && req.archive.archive != LINK_ARCHIVE_EXTDATA)
             return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);   /* saves only */
-        if (h->len != sizeof(req) + req.pathLen + req.archive.length ||
+        if (req.archive.length > LINK_MAX_PAYLOAD ||
+            (u64)h->len != (u64)sizeof(req) + req.pathLen + req.archive.length ||
             (u64)req.archive.offset + req.archive.length > req.fileSize ||
             !arcPath(payload + sizeof(req), req.pathLen))
             return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
@@ -7078,6 +7108,8 @@ static void playLogStopThread(void)
     threadFree(g_playThread);
     g_playThread = NULL;
     if (g_cfgDirty) { g_cfgDirty = false; saveConfigNow(); }   /* nothing of it lost */
+    saveFavsPending();   /* a favourite set just before quitting either (the thread may have
+                            seen the quit first) */
 }
 
 /* ------------------------------------------------------------------ */
@@ -7156,6 +7188,18 @@ static int archiveSync(void)
     if (!ring) { g_arcFail = "memory"; return -1; }
     s64 count = 0;
     FILE* f = fopen(ARC("playhistory.bin"), "r+b");
+    if (f)
+    {
+        fseek(f, 0, SEEK_END);
+        const long fileLen = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (fileLen >= 0 && fileLen < 16)
+        {
+            /* only a cut-off header (power gone right after it was made): made anew */
+            fclose(f);
+            f = NULL;
+        }
+    }
     if (f)
     {
         u8 h[16];
