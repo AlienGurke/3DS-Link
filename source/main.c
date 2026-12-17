@@ -6716,6 +6716,7 @@ static void jumpText(char* out, size_t n, s64 seconds)
 }
 
 static int archiveSync(void);
+static const char* volatile g_arcFail = "";   /* why archiveSync gave -1 */
 static void archiveWait(void);
 static void archiveClockNote(const char* fmt, ...);
 static s64 g_arcCount;
@@ -7147,9 +7148,12 @@ static int archiveSync(void)
     mkdir(g_arcDir, 0777);
     s32 size = -1;
     if (R_FAILED(playHistoryWord(IPC_MakeHeader(0x809, 0, 0), &size)) || size < 0 || size > PLAY_RING)
+    {
+        g_arcFail = "the 3DS's Activity Log (size)";
         return -1;
+    }
     PlayEntry* ring = (PlayEntry*)malloc(sizeof(PlayEntry) * (size ? size : 1));
-    if (!ring) return -1;
+    if (!ring) { g_arcFail = "memory"; return -1; }
     s64 count = 0;
     FILE* f = fopen(ARC("playhistory.bin"), "r+b");
     if (f)
@@ -7159,6 +7163,7 @@ static int archiveSync(void)
         {
             fclose(f);   /* not an archive of ours: never touched */
             free(ring);
+            g_arcFail = "playhistory.bin is no archive of ours";
             return -1;
         }
         fseek(f, 0, SEEK_END);
@@ -7172,6 +7177,7 @@ static int archiveSync(void)
         {
             if (f) fclose(f);
             free(ring);
+            g_arcFail = "playhistory.bin could not be made";
             return -1;
         }
     }
@@ -7182,7 +7188,7 @@ static int archiveSync(void)
     if (k > 0)
     {
         fseek(f, 16 + (long)(count - k) * 12, SEEK_SET);
-        if (fread(tail, sizeof(PlayEntry), k, f) != (size_t)k) { fclose(f); free(ring); return -1; }
+        if (fread(tail, sizeof(PlayEntry), k, f) != (size_t)k) { fclose(f); free(ring); g_arcFail = "reading playhistory.bin"; return -1; }
     }
     /* the 3DS's log is read from its newest end backwards, 2048 entries at a time, only until
        the archive's last entries turn up - usually in the first piece */
@@ -7194,7 +7200,7 @@ static int archiveSync(void)
         if (n > 0)
         {
             lo -= n;
-            if (R_FAILED(playHistoryRead(lo, n, ring + lo))) { fclose(f); free(ring); return -1; }
+            if (R_FAILED(playHistoryRead(lo, n, ring + lo))) { fclose(f); free(ring); g_arcFail = "the 3DS's Activity Log (entries)"; return -1; }
         }
         if (k == 0) { if (lo == 0) from = 0; continue; }   /* a new archive takes everything */
         for (s32 p = searched - 1; p >= lo + k; p--)   /* the newest place first */
@@ -7223,7 +7229,7 @@ static int archiveSync(void)
         archiveCopyAppend(before + (gap ? 1 : 0), ring + from, add);
     }
     free(ring);
-    if (!ok) return -1;
+    if (!ok) { g_arcFail = "writing playhistory.bin"; return -1; }
     g_arcCount = count + add;
     return add;
 }
@@ -7701,6 +7707,14 @@ static void archiveThread(void* arg)
        reading it took a while and 3DS Link waited) */
     u64 t0 = osGetTime();
     int added = archiveSync();
+    /* (once seen right after the start, 16.12.: the Activity Log not readable for a moment -
+       tried again twice, 3 s apart; nothing is lost otherwise, the next run takes it all) */
+    for (int again = 0; added < 0 && again < 2 && g_running; again++)
+    {
+        playCheckLog("archive: not read (%s) - again in 3 s\n", g_arcFail);
+        svcSleepThread(3000000000LL);
+        added = archiveSync();
+    }
     if (!onlyHistory) archiveConsole();
     u64 t1 = osGetTime();
     /* the entries are what counts: said now, the system data goes on quietly */
