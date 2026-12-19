@@ -439,6 +439,7 @@ static void putEmulatorNameAs(char* s, size_t size, const char* name)
     snprintf(s, size, "%s", out);
 }
 static void putEmulatorName(char* s, size_t size) { putEmulatorNameAs(s, size, emulatorName()); }
+static bool gbaActive(void) { return g_client == LINK_CLIENT_MGBA; }
 
 static void applyLanguage(void)
 {
@@ -818,7 +819,12 @@ static volatile bool g_videoOff = false;         /* bottom screen picture off (s
 static bool g_topVideo;
 static bool g_mvdReady;
 /* the PC sends a picture: for the bottom screen, or for the top one (bottom off) */
-static bool videoWanted(void) { return !g_videoOff || g_topVideo; }
+/* a GBA game (mGBA) always shows on the top screen, the bottom one stays dark - the GBA has
+   one screen; the settings for the two screens are for DS and 3DS games */
+static bool gbaActive(void);
+static bool topVideoOn(void) { return g_topVideo || gbaActive(); }
+static bool bottomOff(void) { return g_videoOff || gbaActive(); }
+static bool videoWanted(void) { return !bottomOff() || topVideoOn(); }
 static volatile u8 g_haveStopEv = 0, g_haveResumeEv = 0, g_haveVideoEv = 0;
 static volatile bool g_saveWriting = false;      /* a save is between WRITE and REPLACE */
 static volatile u64 g_saveWriteTime = 0;
@@ -6048,7 +6054,7 @@ static void inputThread(void* arg)
             p.dsTouchX = dsX;
             p.dsTouchY = dsY;
             p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0) |
-                      (g_topWant ? LINK_INPUT_TOP : 0) | (g_videoOff ? LINK_INPUT_NOBOTTOM : 0) |
+                      (g_topWant ? LINK_INPUT_TOP : 0) | (bottomOff() ? LINK_INPUT_NOBOTTOM : 0) |
                       ((u32)g_topZoom << LINK_INPUT_TOPSIZE_SHIFT) |
                       (fastFwd ? LINK_INPUT_FASTFWD : 0) | (g_ffSound ? 0 : LINK_INPUT_FFMUTE) |
                       (capture && g_menuPause && g_gameStarted ? LINK_INPUT_MENU : 0);
@@ -8744,7 +8750,7 @@ int main(int argc, char** argv)
         lastZoom = zoom;
         lastSizeShow = sizeShow;
         lastHaveVideo = haveVideo;
-        if (g_videoOff) redrawBoth = 2;   /* screen is dark; draw again once it is back on */
+        if (bottomOff()) redrawBoth = 2;   /* screen is dark; draw again once it is back on */
         else if (redrawBoth > 0)
         {
             STAGE("bottom screen");
@@ -8762,7 +8768,7 @@ int main(int argc, char** argv)
             /* asked for while the game runs, also while text covers it: the PC keeps sending
                the same picture, so it is back at once after a menu (the test with melonDS:
                each menu made the PC and the decoder start anew, and took a while) */
-            g_topWant = g_topVideo && g_tcpConnected &&
+            g_topWant = topVideoOn() && g_tcpConnected &&
                         g_gameStarted;
             /* on once a picture with the top screen is there; stays on in between */
             bool active = g_topWant && !covered && haveVideo && (g_topActive || g_topHas[g_rotIdx]);
@@ -9211,14 +9217,14 @@ int main(int argc, char** argv)
             if (!lidDark)
             {
                 if (shown || !g_gameStarted) setTopBacklight(true);
-                else if (g_topDark && !g_topVideo) setTopBacklight(false);
+                else if (g_topDark && !topVideoOn()) setTopBacklight(false);
             }
         }
         /* no picture (no game, or it ended): the bottom screen dark - except for a moment when
            the DS size is chosen. Its light comes back with the next picture. */
         {
             bool idleDark = !haveVideo && !sizeShow;
-            setBottomBacklight(!g_videoOff && !lidDark && !idleDark);
+            setBottomBacklight(!bottomOff() && !lidDark && !idleDark);
         }
 
         /* the menu: only what makes sense right now */
@@ -9252,12 +9258,16 @@ int main(int argc, char** argv)
         items[itemCount++] = MI_SHOTMODE;
         /* picture: both screens (3DS games from Azahar, DS games from melonDS); the DS sizes
            only where DS games are - melonDS runs one, or the DS list is open */
-        items[itemCount++] = MI_BOTTOM;
-        items[itemCount++] = MI_TOPVIDEO;
+        if (!gbaActive())
+        {
+            /* (a GBA game: always on the top screen) */
+            items[itemCount++] = MI_BOTTOM;
+            items[itemCount++] = MI_TOPVIDEO;
+        }
         bool dsHere = g_connected[0] && (g_gameStarted ? g_client == LINK_CLIENT_MELONDS : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
         if (dsHere) items[itemCount++] = MI_TOPSIZE;
-        if (!g_videoOff || g_topVideo) items[itemCount++] = MI_PACE;
+        if (videoWanted()) items[itemCount++] = MI_PACE;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
         /* this 3DS */
         items[itemCount++] = MI_STATUSBAR;
