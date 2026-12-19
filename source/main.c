@@ -168,16 +168,26 @@ static volatile u32 g_client = LINK_CLIENT_MELONDS;
 static volatile bool g_clientChanged = false;   /* server thread -> main loop */
 #define NATIVE() (g_client == LINK_CLIENT_AZAHAR)
 
-/* Both emulators may be connected at once. One is the active one (g_client): it gets the
-   buttons and sends the picture; the other only gets status packets (LINK_INPUT_IDLE).
-   Index (CI): 0 melonDS, 1 Azahar - the same as the tabs of the game list. Events for an
-   emulator are bit masks of these (1 << CI). */
-#define CI(c) ((c) == LINK_CLIENT_AZAHAR ? 1 : 0)
-#define CLIENT_OF(i) ((i) == 1 ? LINK_CLIENT_AZAHAR : LINK_CLIENT_MELONDS)
+/* All emulators may be connected at once. One is the active one (g_client): it gets the
+   buttons and sends the picture; the others only get status packets (LINK_INPUT_IDLE).
+   Index (CI): 0 melonDS, 1 Azahar, 2 mGBA - the same as the tabs of the game list. Events
+   for an emulator are bit masks of these (1 << CI). */
+#define NCLIENTS 3
+#define CI(c) ((c) == LINK_CLIENT_AZAHAR ? 1 : (c) == LINK_CLIENT_MGBA ? 2 : 0)
+#define CLIENT_OF(i) ((i) == 1 ? LINK_CLIENT_AZAHAR : (i) == 2 ? LINK_CLIENT_MGBA : LINK_CLIENT_MELONDS)
 #define ACTIVE_BIT ((u8)(1u << CI(g_client)))
-static volatile bool g_connected[2] = { false, false };
+static volatile bool g_connected[NCLIENTS] = { false, false, false };
 static volatile u16 g_activeUdpPort = 0;   /* UDP port the active emulator sends from (net order) */
-static const char* emulatorName(void) { return NATIVE() ? "Azahar" : "melonDS"; }
+static const char* clientName(int ci) { return ci == 1 ? "Azahar" : ci == 2 ? "mGBA" : "melonDS"; }
+static const char* emulatorName(void) { return clientName(CI(g_client)); }
+/* another connected emulator than ci (the first one), -1: none */
+static int otherConnected(int ci)
+{
+    for (int c = 0; c < NCLIENTS; c++)
+        if (c != ci && g_connected[c]) return c;
+    return -1;
+}
+static bool anyConnected(void) { return otherConnected(-1) >= 0; }
 
 enum StrId
 {
@@ -609,7 +619,7 @@ static bool socDrain(u32 ms)
 
 /* The server threads' connections: which socket service generation each was accepted in
    (g_slotFd, g_slotGen are defined further down) */
-#define SERVER_SLOTS 3
+#define SERVER_SLOTS 4   /* one per emulator + one for a reconnect */
 static volatile int g_slotFd[SERVER_SLOTS];
 static volatile u32 g_slotGen[SERVER_SLOTS];
 
@@ -786,7 +796,7 @@ static volatile bool g_sessionSame = false;      /* melonDS confirmed the game w
 static volatile bool g_sessionEnded = false;     /* melonDS runs no game any more */
 /* the game state of the emulator that is not active (g_lock) */
 typedef struct { bool started, pending; char game[128]; } SavedGame;
-static SavedGame g_saved[2];
+static SavedGame g_saved[NCLIENTS];
 static volatile bool g_videoOff = false;         /* bottom screen picture off (setting) */
 static bool g_topVideo;
 static bool g_mvdReady;
@@ -802,7 +812,7 @@ static bool g_statusBar = true;                  /* battery/WiFi top right (sett
 static volatile u8 g_battery = 255, g_wifi = 255;
 static volatile bool g_charging = false, g_lidClosed = false;
 static volatile bool g_keepAwake = false;        /* closing the 3DS keeps the game running (the active emulator's setting) */
-static volatile bool g_keepAwakeOf[2] = { false, false };   /* each emulator's setting */
+static volatile bool g_keepAwakeOf[NCLIENTS] = { false, false, false };   /* each emulator's setting */
 
 /* the clock (link menu > Clock): a time jump made here moves the raw RTC (like RTChanger,
    the 3DS restarts); remembered so it can be undone. While one is on, no PC may connect
@@ -811,7 +821,7 @@ static s64 g_ownJump = 0;                 /* seconds the RTC is ahead of the rea
 static int g_penaltyStep = 0;             /* "remove the lock": 1 = step 1 done */
 static int g_penaltyDays = 3;
 static int g_clockShiftH = 0;             /* own shift for "clock from the PC", hours */
-static volatile s64 g_emuJump[2] = { 0, 0 };   /* the time jump of each emulator (shown) */
+static volatile s64 g_emuJump[NCLIENTS] = { 0, 0, 0 };   /* the time jump of each emulator (shown) */
 static volatile s64 g_pcLocalMs = 0;      /* the PC's local time (LinkOptionsExt) ... */
 static volatile u64 g_pcLocalAt = 0;      /* ... and our osGetTime when it came (0 = none) */
 static volatile bool g_jumpRefused = false;    /* a PC was turned away (time jump on) */
@@ -825,7 +835,7 @@ static int g_pcDelIdx = -1;               /* the PC whose play time is to be del
    on; a kind of game whose note did not check out (bit 1 3DS, 2 DS) is left to the PC. */
 static bool g_playLog = true;
 static volatile u8 g_playLogFailed = 0;
-static volatile u64 g_playingTid[2] = { 0, 0 };   /* LINK_CMD_PLAYING of each emulator */
+static volatile u64 g_playingTid[NCLIENTS] = { 0, 0, 0 };   /* LINK_CMD_PLAYING of each emulator */
 static u8 playKind(u64 tid) { return (tid >> 32) == 0x00048004ull ? 2 : 1; }
 /* play time exchange with the PCs (docs/pc-activity.md): which PCs are "mine" (their play
    time comes along, and with g_copyToPc everything goes to them) or someone else's (nothing
@@ -1082,7 +1092,7 @@ static volatile u32 g_rttAvgUs = 0;
 /* H.264 packets asked for again: the emulator (CI) sends them again (it said so with
    LINK_CMD_VIDEOCAPS). Asked by the receiver and the decoder, sent by the input thread
    right after its own packet - the buttons always go first */
-static volatile bool g_nackPeer[2] = { false, false };
+static volatile bool g_nackPeer[NCLIENTS] = { false, false, false };
 #define NACK_QUEUE 8
 static LightLock g_nackLock;
 static LinkVideoNack g_nackQueue[NACK_QUEUE];
@@ -2378,7 +2388,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         r.isNew3DS = isNew ? 1 : 0;
         snprintf(r.name, sizeof(r.name), "%s", isNew ? "New 3DS" : "3DS");
         snprintf(r.lang, sizeof(r.lang), "%s", g_langCodes[g_lang]);
-        r.flags = videoWanted() ? 0 : LINK_HELLO_VIDEO_OFF;
+        r.flags = (videoWanted() ? 0 : LINK_HELLO_VIDEO_OFF) | LINK_HELLO_MGBA;
         uint32_t ver = (h->len >= 4) ? *(uint32_t*)payload : 0;
         if (ver == LINK_VERSION && g_ownJump != 0)
         {
@@ -2389,7 +2399,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (ver == LINK_VERSION)
         {
             uint32_t client = (h->len >= 8) ? ((uint32_t*)payload)[1] : LINK_CLIENT_MELONDS;
-            if (client != LINK_CLIENT_AZAHAR) client = LINK_CLIENT_MELONDS;
+            if (client != LINK_CLIENT_AZAHAR && client != LINK_CLIENT_MGBA) client = LINK_CLIENT_MELONDS;
             *ci = CI(client);
             g_connected[*ci] = true;
             if (g_wakeAt && !g_wakeGreetAt) g_wakeGreetCi = *ci;
@@ -2563,7 +2573,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
     case LINK_CMD_POLLEVENT:
     {
         /* runs without the command lock (see serverThread): its own buffer */
-        static u8 evbuf[2][sizeof(LinkEvent) + 2 * LINK_MAX_PATH];
+        static u8 evbuf[NCLIENTS][sizeof(LinkEvent) + 2 * LINK_MAX_PATH];
         if (*ci < 0) return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
         u8* out = evbuf[*ci];
         const u8 me = (u8)(1u << *ci);
@@ -3845,8 +3855,8 @@ static int openUdpSocket(u16 port, int rcvbuf)
    so asking for events never waits behind the other emulator's long transfer. */
 static LightLock g_cmdLock;
 static LightLock g_acceptLock;
-static volatile int g_slotFd[SERVER_SLOTS] = { -1, -1, -1 };
-static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1 };
+static volatile int g_slotFd[SERVER_SLOTS] = { -1, -1, -1, -1 };
+static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1, -1 };
 /* who closes a connection: g_slotLock guards g_slotFd. Whoever takes the fd out (sets -1)
    closes it - the server thread when the connection ends, or the main thread before the socket
    service restarts (a socket closed after the restart could hit a new socket with the same
@@ -4036,7 +4046,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         if (h.cmd == LINK_CMD_HELLO && ci >= 0 && g_slotCi[slot] != ci)
         {
             g_slotCi[slot] = ci;
-            playCheckLog("connection: slot %d greeted by %s\n", slot, ci == 1 ? "Azahar" : "melonDS");
+            playCheckLog("connection: slot %d greeted by %s\n", slot, clientName(ci));
             /* the same emulator on another connection: that one is dead (it reconnected) */
             if (connEnter(fd, "ending an old connection"))
             {
@@ -4051,7 +4061,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     }
 
     playCheckLog("connection: slot %d (%s) ended after %lu ms\n", slot,
-                 ci < 0 ? "no hello" : ci == 1 ? "Azahar" : "melonDS", (unsigned long)(osGetTime() - connStart));
+                 ci < 0 ? "no hello" : clientName(ci), (unsigned long)(osGetTime() - connStart));
     LightLock_Lock(&g_cmdLock);
     if (g_arcUser == slot) closeLinkArchive();   /* the emulator is gone: let go of the save */
     LightLock_Unlock(&g_cmdLock);
@@ -4087,9 +4097,10 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
             {
                 g_tcpConnected = false;
                 setStatusText("");
-                /* the other one is there: it becomes the active one */
-                if (g_connected[1 - ci] && !(g_sleepKeep && CLIENT_OF(ci) == g_sleepClient))
-                    switchActive(CLIENT_OF(1 - ci));
+                /* another one is there: it becomes the active one */
+                const int other = otherConnected(ci);
+                if (other >= 0 && !(g_sleepKeep && CLIENT_OF(ci) == g_sleepClient))
+                    switchActive(CLIENT_OF(other));
             }
         }
     }
@@ -5742,9 +5753,9 @@ static void inputThread(void* arg)
 {
     (void)arg;
     /* the UDP address of each emulator (CI); the active one gets the buttons */
-    struct sockaddr_in peers[2];
-    bool havePeers[2] = { false, false };
-    u64 lastHellos[2] = { 0, 0 };
+    struct sockaddr_in peers[NCLIENTS];
+    bool havePeers[NCLIENTS] = { false, false, false };
+    u64 lastHellos[NCLIENTS] = { 0, 0, 0 };
     u32 idleId = 0;
     u64 lastIdleSend = 0;
     struct sockaddr_in peer;
@@ -5913,7 +5924,7 @@ static void inputThread(void* arg)
                 /* (none accepted yet in this run: 0 - the difference to it would be meaningless) */
                 const u32 acceptedAt = g_lastAcceptAt;
                 const bool longAgo = acceptedAt == 0 || (s32)((u32)tf - acceptedAt) > 20000;
-                if (!g_connected[0] && !g_connected[1] && longAgo && (s64)(tf - lastRelisten) > 10000)
+                if (!anyConnected() && longAgo && (s64)(tf - lastRelisten) > 10000)
                 {
                     lastRelisten = tf;
                     g_relisten = true;
@@ -5930,7 +5941,7 @@ static void inputThread(void* arg)
                 lastHellos[c] = osGetTime();
             }
         }
-        for (int c = 0; c < 2; c++)
+        for (int c = 0; c < NCLIENTS; c++)
         {
             if (g_bulkActive) lastHellos[c] = osGetTime();   /* we were not looking */
             if (havePeers[c] && osGetTime() - lastHellos[c] > 5000) havePeers[c] = false;
@@ -5939,8 +5950,10 @@ static void inputThread(void* arg)
         peer = peers[act];
         havePeer = havePeers[act];
         g_activeUdpPort = havePeer ? peer.sin_port : 0;
-        /* the other emulator: only the state of the console, every 50 ms, no buttons */
-        if (pass && havePeers[1 - act] && !g_bulkActive && osGetTime() - lastIdleSend >= 50)
+        /* the other emulators: only the state of the console, every 50 ms, no buttons */
+        bool idlePeer = false;
+        for (int c = 0; c < NCLIENTS; c++) idlePeer |= c != act && havePeers[c];
+        if (pass && idlePeer && !g_bulkActive && osGetTime() - lastIdleSend >= 50)
         {
             LinkInputPacket ip;
             memset(&ip, 0, sizeof(ip));
@@ -5950,8 +5963,10 @@ static void inputThread(void* arg)
             ip.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
                         (g_lidClosed ? LINK_STATUS_LIDCLOSED : 0) |
                        LINK_STATUS_SLIDER | ((u32)(osGet3DSliderState() * 255.0f + 0.5f) << 24);
-            g_inputStage = "sending to the other emulator";
-            sendto(g_udpFd, &ip, sizeof(ip), 0, (struct sockaddr*)&peers[1 - act], sizeof(peers[1 - act]));
+            g_inputStage = "sending to the other emulators";
+            for (int c = 0; c < NCLIENTS; c++)
+                if (c != act && havePeers[c])
+                    sendto(g_udpFd, &ip, sizeof(ip), 0, (struct sockaddr*)&peers[c], sizeof(peers[c]));
             lastIdleSend = osGetTime();
         }
 
@@ -6565,7 +6580,8 @@ static void loadConfig(void)
         else if (sscanf(line, "topdark=%d", &v) == 1) g_topDark = v != 0;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
-        else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR : LINK_CLIENT_MELONDS;
+        else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR :
+                                                               v == (int)LINK_CLIENT_MGBA ? LINK_CLIENT_MGBA : LINK_CLIENT_MELONDS;
         else if (strncmp(line, "last3ds=", 8) == 0)
         {
             snprintf(g_lastLib, sizeof(g_lastLib), "%s", line + 8);
@@ -8373,7 +8389,7 @@ int main(int argc, char** argv)
                 g_menuOpen = g_sleepMenuOpen;
                 g_linkMenuOpen = g_sleepLinkMenu;
             }
-            playCheckLog("wake: %s active again, %s\n", g_client == LINK_CLIENT_AZAHAR ? "Azahar" : "melonDS",
+            playCheckLog("wake: %s active again, %s\n", emulatorName(),
                          !g_gameStarted ? "no game running" : g_menuOpen ? "game list as before" :
                          g_linkMenuOpen ? "3DS Link menu as before" : "in the game");
             redrawBoth = 2;
@@ -8383,11 +8399,11 @@ int main(int argc, char** argv)
         {
             /* it did not come back: the other one, if it is there */
             g_sleepKeep = false;
-            if (!g_connected[CI(g_client)] && g_connected[1 - CI(g_client)])
+            const int other = otherConnected(CI(g_client));
+            if (!g_connected[CI(g_client)] && other >= 0)
             {
-                playCheckLog("wake: %s not back within 60 s - the other emulator takes over\n",
-                             g_client == LINK_CLIENT_AZAHAR ? "Azahar" : "melonDS");
-                switchActive(CLIENT_OF(1 - CI(g_client)));
+                playCheckLog("wake: %s not back within 60 s - %s takes over\n", emulatorName(), clientName(other));
+                switchActive(CLIENT_OF(other));
             }
         }
         bool native = NATIVE();
@@ -9589,12 +9605,12 @@ int main(int argc, char** argv)
                 if (g_jumpRefused) snprintf(l2, sizeof(l2), "%s", T(S_C_BLOCK));
             }
             else
-                for (int i = 0; i < 2; i++)
+                for (int i = 0; i < NCLIENTS; i++)
                     if (g_connected[i] && g_emuJump[i] != 0)
                     {
                         jumpText(jt, sizeof(jt), g_emuJump[i]);
                         char who[40];
-                        snprintf(who, sizeof(who), "%s %s", i == 1 ? "Azahar" : "melonDS", jt);
+                        snprintf(who, sizeof(who), "%s %s", clientName(i), jt);
                         size_t len = strlen(l2);
                         if (len == 0) snprintf(l2, sizeof(l2), T(S_C_JUMPLINE), who);
                         else snprintf(l2 + len, sizeof(l2) - len, ", %s", who);
@@ -9602,19 +9618,17 @@ int main(int argc, char** argv)
             setLine(2, "\x1b[35m%.49s", l2);
         }
         setLine(3, "%-12s \x1b[33m%s", T(S_IP), inet_ntoa(ip));
-        /* both emulators: connected or not; the active one (buttons, picture) marked */
-        {
-            char st[2][40];
-            for (int i = 0; i < 2; i++)
-                snprintf(st[i], sizeof(st[i]), "%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
-                         g_connected[i] ? T(S_CONNECTED) : T(S_WAITING),
-                         g_connected[i] && CI(g_client) == i && g_connected[1 - i] ? "*" : "");
-            setLine(4, "%-12s %s\x1b[0m   Azahar: %s", "melonDS:", st[0], st[1]);
-        }
+        /* the emulators: connected or not; the active one (buttons, picture) marked when
+           another one is connected too */
+        char st[NCLIENTS][40];
+        for (int i = 0; i < NCLIENTS; i++)
+            snprintf(st[i], sizeof(st[i]), "%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
+                     g_connected[i] ? T(S_CONNECTED) : T(S_WAITING),
+                     g_connected[i] && CI(g_client) == i && otherConnected(i) >= 0 ? "*" : "");
+        setLine(4, "%-12s %s\x1b[0m   Azahar: %s", "melonDS:", st[0], st[1]);
         setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
                 in.haveUdpPeer ? T(S_ACTIVE) : "-", T(S_PICTURE), haveVideo ? "\x1b[32m" : "\x1b[90m", haveVideo ? "ok" : "-");
-        /* (the DS sizes are in the menu, where DS games are) */
-        setLine(6, "%s", "");
+        setLine(6, "%-12s %s\x1b[0m", "mGBA:", st[2]);
         setLine(7, "\x1b[90m%.49s", xi);
         setLine(8, "\x1b[33m%.49s", status);
         setLine(9, "\x1b[90m%.49s", xi2);
