@@ -217,7 +217,7 @@ enum StrId
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
     S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
     S_ONLY_3DS,
-    S_TAB_GBA, S_NEED_MGBA,
+    S_TAB_GBA, S_NEED_MGBA, S_NO_GBA,
     S_COUNT
 };
 
@@ -269,7 +269,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
         "Only on this 3DS - not in Azahar's game list",
-        "GBA - mGBA", "To start a GBA game: connect mGBA-Link",
+        "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -319,7 +319,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
         "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
-        "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden",
+        "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -353,7 +353,7 @@ static const char* const g_strKeys[] = {
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
     "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
     "only_3ds",
-    "tab_gba", "need_mgba",
+    "tab_gba", "need_mgba", "no_gba",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -3703,7 +3703,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         /* everything goes to this PC: first the newest of this console (what was played since
            the app started) - not while a game runs, and at most every 2 minutes */
         if (state == LINK_ACT_MINE && g_copyToPc && !g_gameStarted && !g_arcBusy &&
-            g_playingTid[0] == 0 && g_playingTid[1] == 0 &&
+            g_playingTid[0] == 0 && g_playingTid[1] == 0 && g_playingTid[2] == 0 &&
             osGetTime() - g_arcLast > 120000)
             g_arcWanted = true;
         u32 flags = (g_copyToPc ? LINK_ACT_COPYALL : 0) | ((g_arcBusy || g_arcWanted) ? LINK_ACT_BUSY : 0);
@@ -5826,7 +5826,7 @@ static void inputThread(void* arg)
         bool udpDead = false;
         {
             u64 tn = osGetTime();
-            bool anyConn = g_connected[0] || g_connected[1];
+            bool anyConn = anyConnected();
             if (!anyConn || g_bulkActive || !lastUdpIn) lastUdpIn = tn;
             else if (tn - lastUdpIn > 3000) { udpDead = true; lastUdpIn = tn; }
         }
@@ -6475,7 +6475,7 @@ static void wakeReport(int tries, u64 wifiAt, u64 restartAt, u64 restartMs, u32 
                  "(port %d), first datagram %s, first connection %s, greeting %s%s\n",
                  (unsigned long)wake, part[0], part[1], (unsigned long)restartMs, tries, part[2], g_listenPort,
                  part[3], part[4], part[5],
-                 greeted ? (ci == 1 ? " (Azahar)" : ci == 0 ? " (melonDS)" : "") : " (none within 30 s)");
+                 greeted ? (ci == 2 ? " (mGBA)" : ci == 1 ? " (Azahar)" : ci == 0 ? " (melonDS)" : "") : " (none within 30 s)");
 }
 
 /* going to the HOME menu (or closing): both screens on, the main loop
@@ -7835,7 +7835,7 @@ static void archiveThread(void* arg)
         u64 since = 0;
         for (int i = 0; i < 150 && !g_arcHurry && g_running; i++)
         {
-            if (g_connected[0] || g_connected[1]) { if (!since) since = osGetTime(); }
+            if (anyConnected()) { if (!since) since = osGetTime(); }
             else since = 0;
             if (since && osGetTime() - since > 3000) break;
             svcSleepThread(100000000LL);
@@ -9324,8 +9324,10 @@ int main(int argc, char** argv)
                     if (yes && g_switchTab == 1) { requestLaunchLib(g_switchIdx); saveConfig(); }
                     else if (yes)
                     {
+                        FileList* shown = g_fl;
                         g_fl = g_switchTab == 2 ? &g_gbaList : &g_dsList;   /* (the list it was asked in) */
                         requestLaunch(g_switchIdx);
+                        g_fl = shown;
                         saveConfig();
                     }
                     break;
@@ -9400,12 +9402,12 @@ int main(int argc, char** argv)
                     if (g_topVideo) { g_topVideo = false; g_topDark = false; }
                     else if (!g_topDark) g_topDark = true;
                     else { g_topVideo = true; g_topDark = false; }
-                    g_haveVideoEv |= 3;   /* with the bottom off, the picture only goes for the top */
+                    g_haveVideoEv |= (u8)((1u << NCLIENTS) - 1);   /* with the bottom off, the picture only goes for the top */
                     saveConfig();
                     break;
                 case MI_BOTTOM:
                     g_videoOff = !g_videoOff;
-                    g_haveVideoEv |= 3;
+                    g_haveVideoEv |= (u8)((1u << NCLIENTS) - 1);
                     saveConfig();
                     break;
                 case MI_SHOT:
@@ -9418,7 +9420,7 @@ int main(int argc, char** argv)
                 case MI_LANG:
                     g_lang = (g_lang + 1) % LANG_COUNT;
                     applyLanguage();
-                    g_haveLangEvent |= 3;
+                    g_haveLangEvent |= (u8)((1u << NCLIENTS) - 1);
                     saveConfig();
                     break;
                 case MI_STOP: g_localAsk = LA_STOP; break;
@@ -9741,7 +9743,8 @@ int main(int argc, char** argv)
                         utf8ToCp437(other, sizeof(other), g_switchIdx < g_libCount ? g_lib[g_switchIdx].name : "");
                     else
                     {
-                        utf8ToCp437(other, sizeof(other), g_switchIdx < g_gameCount ? g_games[g_switchIdx] : "");
+                        const FileList* sl = g_switchTab == 2 ? &g_gbaList : &g_dsList;
+                        utf8ToCp437(other, sizeof(other), g_switchIdx < sl->count ? sl->games[g_switchIdx] : "");
                         if (strlen(other) > 4) other[strlen(other) - 4] = 0;
                     }
                     snprintf(lines[count++], 52, "%s", T(S_D_SWITCH_T));
@@ -10026,7 +10029,7 @@ int main(int argc, char** argv)
                     else setLine(11 + r, "%c\x1b[33m%c\x1b[0m %s%-42.42s\x1b[32m%s", lead, star, grey ? "\x1b[90m" : "", shown, mark ? markText : "");
                 }
                 else if (r == 0 && listCount == 0)
-                    setLine(11 + r, "\x1b[31m  %s", T(g_tab == 1 ? S_NO_LIB : S_NO_GAMES));
+                    setLine(11 + r, "\x1b[31m  %s", T(g_tab == 1 ? S_NO_LIB : g_tab == 2 ? S_NO_GBA : S_NO_GAMES));
                 else setLine(11 + r, "");
             }
             if (!g_connected[g_tab])
@@ -10044,7 +10047,7 @@ int main(int argc, char** argv)
 
         setLine(28, "\x1b[90m%s", T(S_HINT_MENU));
         setLine(29, "\x1b[90m%s", isNew3DS && !native ? T(S_HINT_CSTICK) : "");
-        setLine(30, "\x1b[90m%s", g_connected[0] || g_connected[1] ? "" : T(S_HINT_CONNECT));
+        setLine(30, "\x1b[90m%s", anyConnected() ? "" : T(S_HINT_CONNECT));
 
         /* HOME: in the 3DS Link menu (its pages, a question) the system's own way to the HOME
            Menu, elsewhere the app's menu (refused by the system, seen with
