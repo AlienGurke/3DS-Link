@@ -217,6 +217,7 @@ enum StrId
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
     S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
     S_ONLY_3DS,
+    S_TAB_GBA, S_NEED_MGBA,
     S_COUNT
 };
 
@@ -268,6 +269,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
         "Only on this 3DS - not in Azahar's game list",
+        "GBA - mGBA", "To start a GBA game: connect mGBA-Link",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -317,6 +319,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
         "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
+        "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -350,6 +353,7 @@ static const char* const g_strKeys[] = {
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
     "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
     "only_3ds",
+    "tab_gba", "need_mgba",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -443,7 +447,8 @@ static void applyLanguage(void)
     {
         utf8ToCp437(g_tr[i], sizeof(g_tr[i]), g_custom[g_lang][i][0] ? g_custom[g_lang][i] : g_strs[g_lang][i]);
         /* texts that name a particular emulator keep their name */
-        if (i != S_TAB_DS && i != S_TAB_3DS && i != S_NEED_MELONDS && i != S_NEED_AZAHAR && i != S_STARTING)
+        if (i != S_TAB_DS && i != S_TAB_3DS && i != S_TAB_GBA && i != S_NEED_MELONDS && i != S_NEED_AZAHAR &&
+            i != S_NEED_MGBA && i != S_STARTING)
             putEmulatorName(g_tr[i], sizeof(g_tr[i]));
     }
 }
@@ -451,13 +456,14 @@ static void applyLanguage(void)
 
 /* "Starting game - waiting for ...": the emulator that starts it (DS game melonDS, 3DS game
    Azahar) - not the one that happens to be active (it said "Azahar" for a DS game) */
-static const char* startingText(bool azahar)
+static const char* startingTextOf(int ci)
 {
-    static char buf[2][96];
-    snprintf(buf[azahar], sizeof(buf[0]), "%s", T(S_STARTING));
-    if (azahar) putEmulatorNameAs(buf[1], sizeof(buf[1]), "Azahar");
-    return buf[azahar];
+    static char buf[NCLIENTS][96];
+    snprintf(buf[ci], sizeof(buf[0]), "%s", T(S_STARTING));
+    putEmulatorNameAs(buf[ci], sizeof(buf[ci]), clientName(ci));
+    return buf[ci];
 }
+static const char* startingText(bool azahar) { return startingTextOf(azahar ? 1 : 0); }
 
 /* text from melonDS arrives as UTF-8 */
 /* the status line; s is UTF-8 (from the PC) */
@@ -779,8 +785,19 @@ static void mkdirParents(const char* path)
 
 #define MAX_GAMES 512
 static char g_romDir[128] = "/roms/nds";
-static char* g_games[MAX_GAMES];
-static int g_gameCount = 0;
+/* the file lists: DS games (.nds in g_romDir) and GBA games (.gba in GBA_DIR, as Advance Menu
+   on this 3DS has them; their saves are where open_agb_firm keeps them). The list code works
+   on the one shown (g_fl, main thread only). */
+#define GBA_DIR "/roms/gba"
+#define GBA_SAVE_DIR "/3ds/open_agb_firm/saves"
+typedef struct { char* games[MAX_GAMES]; int count; char last[256]; } FileList;
+static FileList g_dsList, g_gbaList;
+static FileList* g_fl = &g_dsList;
+#define g_games (g_fl->games)
+#define g_gameCount (g_fl->count)
+#define g_lastGame (g_fl->last)   /* file name of the game launched last from that list */
+static bool listIsGba(void) { return g_fl == &g_gbaList; }
+static const char* listDir(void) { return listIsGba() ? GBA_DIR : g_romDir; }
 static volatile bool g_menuOpen = true;      /* game list shown, input not sent to the game */
 static volatile bool g_gameStarted = false;
 static char g_currentGame[128] = "";
@@ -1334,14 +1351,13 @@ static char g_eventSave[LINK_MAX_PATH];
 #define MAX_FAVS 128
 static char* g_favs[MAX_FAVS];
 static int g_favCount = 0;
-static char g_lastGame[256] = "";   /* file name of the last launched game */
 static int g_resortLists = 0;  /* (main thread) a game was started: 1 the DS list, 2 the 3DS list sorted again */
 
 /* games that are completely on the PC already (sent by melonDS, guarded by g_lock) */
 #define MAX_ONPC 512
-static char* g_onPcBuf = NULL;
-static char* g_onPc[MAX_ONPC];
-static int g_onPcCount = 0;
+static char* g_onPcBuf[2] = { NULL, NULL };   /* [0] melonDS, [1] mGBA */
+static char* g_onPc[2][MAX_ONPC];
+static int g_onPcCount[2] = { 0, 0 };
 static volatile u32 g_onPcVersion = 0;   /* changes whenever the set changes */
 
 /* 3DS games: Azahar's game list (LINK_CMD_LIBRARY). The server thread only hands the
@@ -1368,8 +1384,9 @@ static u8 g_haveLibReqEv = 0;  /* Y on the 3DS tab: Azahar sends its list anew *
 
 static bool isOnPcLocked(const char* name)
 {
-    for (int i = 0; i < g_onPcCount; i++)
-        if (strcasecmp(g_onPc[i], name) == 0) return true;
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < g_onPcCount[k]; i++)
+            if (strcasecmp(g_onPc[k][i], name) == 0) return true;
     return false;
 }
 
@@ -1512,19 +1529,25 @@ static bool hasNdsExt(const char* name)
     size_t n = strlen(name);
     return n > 4 && strcasecmp(name + n - 4, ".nds") == 0;
 }
+static bool hasGbaExt(const char* name)
+{
+    size_t n = strlen(name);
+    return n > 4 && strcasecmp(name + n - 4, ".gba") == 0;
+}
 
 static void scanGames(void)
 {
     for (int i = 0; i < g_gameCount; i++) free(g_games[i]);
     g_gameCount = 0;
     char dir[160];
-    snprintf(dir, sizeof(dir), "sdmc:%s", g_romDir);
+    snprintf(dir, sizeof(dir), "sdmc:%s", listDir());
     DIR* d = opendir(dir);
     if (!d) return;
     struct dirent* e;
+    const bool gba = listIsGba();
     while ((e = readdir(d)) != NULL && g_gameCount < MAX_GAMES)
     {
-        if (e->d_type == DT_DIR || !hasNdsExt(e->d_name)) continue;
+        if (e->d_type == DT_DIR || !(gba ? hasGbaExt(e->d_name) : hasNdsExt(e->d_name))) continue;
         g_games[g_gameCount++] = strdup(e->d_name);
     }
     closedir(d);
@@ -1539,28 +1562,38 @@ static bool sdExists(const char* sdPath)
     return stat(full, &st) == 0;
 }
 
-/* the user picked a game: prepare the event melonDS will fetch */
+/* the user picked a game of the list shown: prepare the event melonDS (DS) or mGBA (GBA) will fetch */
 static void requestLaunch(int idx)
 {
     if (idx < 0 || idx >= g_gameCount) return;
     const char* name = g_games[idx];
+    const bool gba = listIsGba();
 
     char rom[LINK_MAX_PATH], base[LINK_MAX_PATH], save[LINK_MAX_PATH], alt[LINK_MAX_PATH];
-    snprintf(rom, sizeof(rom), "%.100s/%.150s", g_romDir, name);
+    snprintf(rom, sizeof(rom), "%.100s/%.150s", listDir(), name);
     snprintf(base, sizeof(base), "%s", name);
-    base[strlen(base) - 4] = '\0';                          /* drop ".nds" */
-    /* TWiLight Menu++ keeps saves in "saves/" next to the ROMs (default)
-       or right next to the ROM */
-    snprintf(save, sizeof(save), "%.100s/saves/%.140s.sav", g_romDir, base);
-    snprintf(alt, sizeof(alt), "%.100s/%.140s.sav", g_romDir, base);
-    if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
+    base[strlen(base) - 4] = '\0';                          /* drop ".nds" / ".gba" */
+    if (gba)
+    {
+        /* where open_agb_firm (Advance Menu) keeps the save of this ROM */
+        snprintf(save, sizeof(save), "%s/%.150s.sav", GBA_SAVE_DIR, base);
+    }
+    else
+    {
+        /* TWiLight Menu++ keeps saves in "saves/" next to the ROMs (default)
+           or right next to the ROM */
+        snprintf(save, sizeof(save), "%.100s/saves/%.140s.sav", g_romDir, base);
+        snprintf(alt, sizeof(alt), "%.100s/%.140s.sav", g_romDir, base);
+        if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
+    }
 
     char full[LINK_MAX_PATH + 8];
     snprintf(full, sizeof(full), "sdmc:%s", rom);
     struct stat st;
     u64 size = (stat(full, &st) == 0) ? (u64)st.st_size : 0;
 
-    if (g_connected[0]) switchActive(LINK_CLIENT_MELONDS);   /* DS games run in melonDS */
+    const int ci = gba ? 2 : 0;
+    if (g_connected[ci]) switchActive(CLIENT_OF(ci));   /* DS games run in melonDS, GBA games in mGBA */
     GLOCK();
     memset(&g_event, 0, sizeof(g_event));
     g_event.type = LINK_EVENT_LAUNCH;
@@ -1569,11 +1602,11 @@ static void requestLaunch(int idx)
     snprintf(g_eventSave, sizeof(g_eventSave), "%s", save);
     g_event.romPathLen = (uint16_t)strlen(g_eventRom);
     g_event.savePathLen = (uint16_t)strlen(g_eventSave);
-    g_haveEvent = 1u << 0;
+    g_haveEvent = (u8)(1u << ci);
     snprintf(g_currentGame, sizeof(g_currentGame), "%.120s", base);
     snprintf(g_lastGame, sizeof(g_lastGame), "%s", name);
-    g_resortLists |= 1;   /* the game played last goes to the top (main loop) */
-    snprintf(g_statusText, sizeof(g_statusText), "%s", startingText(false));
+    g_resortLists |= gba ? 4 : 1;   /* the game played last goes to the top (main loop) */
+    snprintf(g_statusText, sizeof(g_statusText), "%s", startingTextOf(ci));
     GUNLOCK();
 
     g_gameStarted = true;
@@ -2794,7 +2827,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (name[0])
         {
             /* the game runs: "Starting game - waiting..." is over */
-            if (strcmp(g_statusText, startingText(false)) == 0 || strcmp(g_statusText, startingText(true)) == 0)
+            if (strcmp(g_statusText, startingText(false)) == 0 || strcmp(g_statusText, startingText(true)) == 0 ||
+                strcmp(g_statusText, startingTextOf(2)) == 0)
                 g_statusText[0] = 0;
             bool same = g_gameStarted && strcmp(g_currentGame, name) == 0;
             g_launchPending = false;
@@ -3446,10 +3480,12 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
 
     case LINK_CMD_GAMELIST:
     {
-        /* the folder the list on the 3DS shows, and its .nds files with sizes */
+        /* the folder the list on the 3DS shows, and its .nds files with sizes (mGBA: the GBA
+           folder and its .gba files) */
         char dir[128];
+        const bool gbaList = *ci == 2;
         GLOCK();
-        snprintf(dir, sizeof(dir), "%s", g_romDir);
+        snprintf(dir, sizeof(dir), "%s", gbaList ? GBA_DIR : g_romDir);
         GUNLOCK();
         uint16_t dirLen = (uint16_t)strlen(dir);
         memcpy(g_outbuf, &dirLen, 2);
@@ -3464,7 +3500,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             while ((e = readdir(d)) != NULL)
             {
                 size_t nameLen = strlen(e->d_name);
-                if (e->d_type == DT_DIR || nameLen == 0 || nameLen > 255 || !hasNdsExt(e->d_name)) continue;
+                if (e->d_type == DT_DIR || nameLen == 0 || nameLen > 255 ||
+                    !(gbaList ? hasGbaExt(e->d_name) : hasNdsExt(e->d_name))) continue;
                 if (used + sizeof(LinkDirEntry) + nameLen > LINK_MAX_PAYLOAD) break;
                 LinkDirEntry de;
                 memset(&de, 0, sizeof(de));
@@ -3488,15 +3525,16 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!buf) return sendResponse(fd, h, LINK_ERR_IO, NULL, 0);
         memcpy(buf, payload, h->len);
         buf[h->len] = '\0';
+        const int k = *ci == 2 ? 1 : 0;
         GLOCK();
-        free(g_onPcBuf);
-        g_onPcBuf = buf;
-        g_onPcCount = 0;
-        for (char* p = buf; *p && g_onPcCount < MAX_ONPC; )
+        free(g_onPcBuf[k]);
+        g_onPcBuf[k] = buf;
+        g_onPcCount[k] = 0;
+        for (char* p = buf; *p && g_onPcCount[k] < MAX_ONPC; )
         {
             char* nl = strchr(p, '\n');
             if (nl) *nl = '\0';
-            if (*p) g_onPc[g_onPcCount++] = p;
+            if (*p) g_onPc[k][g_onPcCount[k]++] = p;
             if (!nl) break;
             p = nl + 1;
         }
@@ -6589,8 +6627,13 @@ static void loadConfig(void)
         }
         else if (strncmp(line, "last=", 5) == 0)
         {
-            snprintf(g_lastGame, sizeof(g_lastGame), "%s", line + 5);
-            g_lastGame[strcspn(g_lastGame, "\r\n")] = '\0';
+            snprintf(g_dsList.last, sizeof(g_dsList.last), "%s", line + 5);
+            g_dsList.last[strcspn(g_dsList.last, "\r\n")] = '\0';
+        }
+        else if (strncmp(line, "lastgba=", 8) == 0)
+        {
+            snprintf(g_gbaList.last, sizeof(g_gbaList.last), "%s", line + 8);
+            g_gbaList.last[strcspn(g_gbaList.last, "\r\n")] = '\0';
         }
         else if (sscanf(line, "romdir=%127[^\r\n]", dir) == 1 && dir[0] == '/')
         {
@@ -6630,9 +6673,10 @@ static void saveConfigNow(void)
 static void saveConfigLocked(void)
 {
     /* (the last games: copied under the lock - the main thread sets them) */
-    static char lastGame[sizeof(g_lastGame)], lastLib[sizeof(g_lastLib)];
+    static char lastGame[sizeof(g_dsList.last)], lastGba[sizeof(g_gbaList.last)], lastLib[sizeof(g_lastLib)];
     GLOCK();
-    memcpy(lastGame, g_lastGame, sizeof(lastGame));
+    memcpy(lastGame, g_dsList.last, sizeof(lastGame));
+    memcpy(lastGba, g_gbaList.last, sizeof(lastGba));
     memcpy(lastLib, g_lastLib, sizeof(lastLib));
     GUNLOCK();
     FILE* f = fopen(CONFIG_PATH ".new", "w");
@@ -6660,6 +6704,7 @@ static void saveConfigLocked(void)
     fprintf(f, "client=%d\n", (int)g_client);
     fprintf(f, "romdir=%s\n", g_romDir);
     if (lastGame[0]) fprintf(f, "last=%s\n", lastGame);
+    if (lastGba[0]) fprintf(f, "lastgba=%s\n", lastGba);
     if (lastLib[0]) fprintf(f, "last3ds=%s\n", lastLib);
     bool ok = fflush(f) == 0 && !ferror(f);
     ok = fclose(f) == 0 && ok;
@@ -8201,6 +8246,9 @@ int main(int argc, char** argv)
     if (g_playLogOpen) playLogTick(false, 0);
     playLogStartThread();
     loadFavs();
+    g_fl = &g_gbaList;
+    scanGames();
+    g_fl = &g_dsList;
     scanGames();
 
     u32* socBuf = (u32*)memalign(SOC_ALIGN, SOC_BUFFERSIZE);
@@ -8285,10 +8333,16 @@ int main(int argc, char** argv)
     bool sleepApplied = false, keepAwakeApplied = false, wasLidDark = false;
     bool isNew3DS = false;
     APT_CheckNew3DS(&isNew3DS);
-    if (g_lastGame[0]) { int i = findGame(g_lastGame); if (i >= 0) menuCursor = i; }
-    g_tab = NATIVE() ? 1 : 0;
-    int tabCursor[2] = { menuCursor, 0 }, tabTop[2] = { 0, 0 };
-    if (g_tab == 1) { menuCursor = 0; }
+    /* the tab of the emulator used last; each file list starts on its game played last */
+    int tabCursor[3] = { 0, 0, 0 }, tabTop[3] = { 0, 0, 0 };
+    for (int k = 0; k < 3; k += 2)
+    {
+        g_fl = k == 2 ? &g_gbaList : &g_dsList;
+        if (g_lastGame[0]) { int i = findGame(g_lastGame); if (i >= 0) tabCursor[k] = i; }
+    }
+    g_tab = CI(g_client);
+    g_fl = g_tab == 2 ? &g_gbaList : &g_dsList;
+    menuCursor = tabCursor[g_tab];
     const int LIST_ROWS = 14;
     int redrawBoth = 2;
 
@@ -8371,11 +8425,12 @@ int main(int argc, char** argv)
             saveConfig();
             redrawBoth = 2;
             /* the list shows the games of the emulator that is connected */
-            int want = NATIVE() ? 1 : 0;
+            int want = CI(g_client);
             if (want != g_tab)
             {
                 tabCursor[g_tab] = menuCursor; tabTop[g_tab] = menuTop;
                 g_tab = want;
+                g_fl = g_tab == 2 ? &g_gbaList : &g_dsList;
                 menuCursor = tabCursor[g_tab]; menuTop = tabTop[g_tab];
             }
             if (!g_gameStarted && !g_linkMenuOpen) g_menuOpen = true;
@@ -8432,19 +8487,26 @@ int main(int argc, char** argv)
                 else tabCursor[1] = c;
             }
         }
-        /* the DS list: what is on the PC changed - sorted anew (on the PC first), the cursor
-           stays on the same game */
+        /* the file lists (DS, GBA): what is on the PC changed - sorted anew (on the PC first),
+           the cursor stays on the same game */
         {
             static u32 pcSeen = 0;
-            if (pcSeen != g_onPcVersion && g_gameCount > 0)
+            if (pcSeen != g_onPcVersion)
             {
                 pcSeen = g_onPcVersion;
-                int cur = g_tab == 0 ? menuCursor : tabCursor[0];
-                char keep[256] = "";
-                if (cur >= 0 && cur < g_gameCount) snprintf(keep, sizeof(keep), "%s", g_games[cur]);
-                sortGames();
-                int i = keep[0] ? findGame(keep) : -1;
-                if (i >= 0) { if (g_tab == 0) menuCursor = i; else tabCursor[0] = i; }
+                FileList* shown = g_fl;
+                for (int k = 0; k < 3; k += 2)
+                {
+                    g_fl = k == 2 ? &g_gbaList : &g_dsList;
+                    if (g_gameCount <= 0) continue;
+                    int cur = g_tab == k ? menuCursor : tabCursor[k];
+                    char keep[256] = "";
+                    if (cur >= 0 && cur < g_gameCount) snprintf(keep, sizeof(keep), "%s", g_games[cur]);
+                    sortGames();
+                    int i = keep[0] ? findGame(keep) : -1;
+                    if (i >= 0) { if (g_tab == k) menuCursor = i; else tabCursor[k] = i; }
+                }
+                g_fl = shown;
             }
         }
         /* a game was started: the one played last goes to the top of its list, the cursor
@@ -8453,7 +8515,14 @@ int main(int argc, char** argv)
         {
             const int which = g_resortLists;
             g_resortLists = 0;
-            if ((which & 1) && g_gameCount > 0) { sortGames(); if (g_tab == 0) menuCursor = 0; else tabCursor[0] = 0; }
+            FileList* shown = g_fl;
+            for (int k = 0; k < 3; k += 2)
+            {
+                if (!(which & (k == 2 ? 4 : 1))) continue;
+                g_fl = k == 2 ? &g_gbaList : &g_dsList;
+                if (g_gameCount > 0) { sortGames(); if (g_tab == k) menuCursor = 0; else tabCursor[k] = 0; }
+            }
+            g_fl = shown;
             if ((which & 2) && g_libCount > 0) { qsort(g_lib, g_libCount, sizeof(LibGame), cmpLib); if (g_tab == 1) menuCursor = 0; else tabCursor[1] = 0; }
         }
         int listCount = g_tab == 1 ? g_libCount : g_gameCount;
@@ -9162,7 +9231,7 @@ int main(int argc, char** argv)
         if (playing && g_tcpConnected) items[itemCount++] = MI_STOP;
         /* backups: of the running game, else of the game selected in the list */
         int bakGame = -1;
-        if (g_gameStarted && !native)
+        if (g_gameStarted && g_client == LINK_CLIENT_MELONDS && !listIsGba())
         {
             for (int i = 0; i < g_gameCount && bakGame < 0; i++)
             {
@@ -9170,7 +9239,7 @@ int main(int argc, char** argv)
                 if (l > 4 && strlen(g_currentGame) == l - 4 && strncmp(g_games[i], g_currentGame, l - 4) == 0) bakGame = i;
             }
         }
-        else if (g_tab == 0 && (native || !g_gameStarted) && menuCursor >= 0 && menuCursor < g_gameCount) bakGame = menuCursor;
+        else if (g_tab == 0 && (g_client != LINK_CLIENT_MELONDS || !g_gameStarted) && menuCursor >= 0 && menuCursor < g_gameCount) bakGame = menuCursor;
         /* Azahar: the game selected in the 3DS tab, while none runs (its save is in use then) */
         int bakLib = -1;
         bool azRuns = native ? g_gameStarted : g_saved[1].started;
@@ -9185,7 +9254,7 @@ int main(int argc, char** argv)
            only where DS games are - melonDS runs one, or the DS list is open */
         items[itemCount++] = MI_BOTTOM;
         items[itemCount++] = MI_TOPVIDEO;
-        bool dsHere = g_connected[0] && (g_gameStarted ? !native : g_tab == 0);
+        bool dsHere = g_connected[0] && (g_gameStarted ? g_client == LINK_CLIENT_MELONDS : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
         if (dsHere) items[itemCount++] = MI_TOPSIZE;
         if (!g_videoOff || g_topVideo) items[itemCount++] = MI_PACE;
@@ -9253,7 +9322,12 @@ int main(int argc, char** argv)
                     break;
                 case LA_SWITCH:
                     if (yes && g_switchTab == 1) { requestLaunchLib(g_switchIdx); saveConfig(); }
-                    else if (yes) { requestLaunch(g_switchIdx); saveConfig(); }
+                    else if (yes)
+                    {
+                        g_fl = g_switchTab == 2 ? &g_gbaList : &g_dsList;   /* (the list it was asked in) */
+                        requestLaunch(g_switchIdx);
+                        saveConfig();
+                    }
                     break;
                 case LA_STOP:
                     if (yes)
@@ -9353,7 +9427,7 @@ int main(int argc, char** argv)
                 case MI_BACKUPS:
                     GLOCK();
                     if (bakLib >= 0) snprintf(g_bakRom, sizeof(g_bakRom), "%s", g_lib[bakLib].path);
-                    else snprintf(g_bakRom, sizeof(g_bakRom), "%.100s/%.150s", g_romDir, g_games[bakGame]);
+                    else snprintf(g_bakRom, sizeof(g_bakRom), "%.100s/%.150s", listDir(), g_games[bakGame]);
                     g_bakCount = 0;
                     g_bakCursor = 0;
                     g_bakWaiting = true;
@@ -9446,9 +9520,10 @@ int main(int argc, char** argv)
         {
             if (mk & (KEY_L | KEY_R))
             {
-                /* the other tab */
+                /* the next tab (R) / the one before (L): DS, 3DS, GBA */
                 tabCursor[g_tab] = menuCursor; tabTop[g_tab] = menuTop;
-                g_tab ^= 1;
+                g_tab = (g_tab + ((mk & KEY_R) ? 1 : 2)) % 3;
+                g_fl = g_tab == 2 ? &g_gbaList : &g_dsList;
                 menuCursor = tabCursor[g_tab]; menuTop = tabTop[g_tab];
                 listCount = g_tab == 1 ? g_libCount : g_gameCount;
                 mk &= ~(KEY_A | KEY_X | KEY_Y);
@@ -9459,7 +9534,7 @@ int main(int argc, char** argv)
             if (mk & KEY_DRIGHT) menuCursor += LIST_ROWS;
             if (menuCursor >= listCount) menuCursor = listCount - 1;
             if (menuCursor < 0) menuCursor = 0;
-            if (g_tab == 0 && (mk & (KEY_X | KEY_Y)) && g_gameCount > 0)
+            if (g_tab != 1 && (mk & (KEY_X | KEY_Y)) && g_gameCount > 0)
             {
                 char keep[256];
                 snprintf(keep, sizeof(keep), "%s", g_games[menuCursor]);
@@ -9491,7 +9566,7 @@ int main(int argc, char** argv)
             {
                 /* the emulator for this tab is not connected: that is the reason (whether the PC
                    has the game cannot be known then) */
-                setStatusTextLocal(T(g_tab == 1 ? S_NEED_AZAHAR : S_NEED_MELONDS));
+                setStatusTextLocal(T(g_tab == 1 ? S_NEED_AZAHAR : g_tab == 2 ? S_NEED_MGBA : S_NEED_MELONDS));
                 mk &= ~KEY_A;
             }
             if ((mk & KEY_A) && listCount > 0 && g_tab == 1 && !g_lib[menuCursor].path)
@@ -9511,7 +9586,8 @@ int main(int argc, char** argv)
                     if (bl > 4) base[bl - 4] = 0;
                 }
                 bool otherRuns = false;   /* the game runs in the emulator of this tab (not active) */
-                if ((g_tab == 1) != native)
+                const bool tabNotActive = CLIENT_OF(g_tab) != g_client;
+                if (tabNotActive)
                 {
                     GLOCK();
                     otherRuns = g_saved[g_tab].started && strcmp(base, g_saved[g_tab].game) == 0;
@@ -9529,7 +9605,7 @@ int main(int argc, char** argv)
                     g_menuOpen = false;
                     g_haveResumeEv |= (u8)(1u << g_tab);
                 }
-                else if ((g_tab == 1) != native) { if (g_tab == 1) { requestLaunchLib(menuCursor); saveConfig(); } else { requestLaunch(menuCursor); saveConfig(); } }
+                else if (tabNotActive) { if (g_tab == 1) { requestLaunchLib(menuCursor); saveConfig(); } else { requestLaunch(menuCursor); saveConfig(); } }
                 else if (g_gameStarted && strcmp(base, g_currentGame) == 0)
                 {
                     /* the game that runs anyway: just go back to it, never restart it */
@@ -9889,11 +9965,15 @@ int main(int argc, char** argv)
         }
         else if (g_menuOpen)
         {
-            /* the tabs: DS games (melonDS) and 3DS games (Azahar) */
-            if (g_tab == 0)
-                setLine(10, "\x1b[46;30m %s \x1b[0m \x1b[90m%s\x1b[0m  %d", T(S_TAB_DS), T(S_TAB_3DS), g_gameCount);
-            else
-                setLine(10, "\x1b[90m%s\x1b[0m \x1b[46;30m %s \x1b[0m  %d", T(S_TAB_DS), T(S_TAB_3DS), g_libCount);
+            /* the tabs: DS games (melonDS), 3DS games (Azahar), GBA games (mGBA) */
+            {
+                const int ids[3] = { S_TAB_DS, S_TAB_3DS, S_TAB_GBA };
+                char tabs[160];
+                size_t tl = 0;
+                for (int k = 0; k < 3 && tl < sizeof(tabs); k++)
+                    tl += (size_t)snprintf(tabs + tl, sizeof(tabs) - tl, k == g_tab ? "\x1b[46;30m %s \x1b[0m" : " \x1b[90m%s\x1b[0m ", T(ids[k]));
+                setLine(10, "%s %d", tabs, g_tab == 1 ? g_libCount : g_gameCount);
+            }
             if (menuCursor < menuTop) menuTop = menuCursor;
             if (menuCursor >= menuTop + LIST_ROWS) menuTop = menuCursor - LIST_ROWS + 1;
             if (menuTop < 0) menuTop = 0;
@@ -9918,7 +9998,7 @@ int main(int argc, char** argv)
                     {
                         utf8ToCp437(name, sizeof(name), g_games[i]);
                         size_t n0 = strlen(name);
-                        if (n0 > 4 && strcasecmp(name + n0 - 4, ".nds") == 0) name[n0 - 4] = '\0';
+                        if (n0 > 4 && (strcasecmp(name + n0 - 4, ".nds") == 0 || strcasecmp(name + n0 - 4, ".gba") == 0)) name[n0 - 4] = '\0';
                         fav = isFav(g_games[i]);
                         last = g_lastGame[0] && strcasecmp(g_games[i], g_lastGame) == 0;
                         GLOCK();
@@ -9950,7 +10030,7 @@ int main(int argc, char** argv)
                 else setLine(11 + r, "");
             }
             if (!g_connected[g_tab])
-                setLine(25, "\x1b[33m%s", T(g_tab == 1 ? S_NEED_AZAHAR : S_NEED_MELONDS));
+                setLine(25, "\x1b[33m%s", T(g_tab == 1 ? S_NEED_AZAHAR : g_tab == 2 ? S_NEED_MGBA : S_NEED_MELONDS));
             else setLine(25, "\x1b[32m%s", T(g_tab == 1 ? S_ON3DS : S_PC_COPIED));
             setLine(26, "\x1b[90m%s", g_gameStarted ? T(S_LIST_HINT_BACK) : T(S_LIST_HINT));
         }
