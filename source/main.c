@@ -4179,6 +4179,9 @@ static volatile u32 g_videoFrames = 0;    /* bumps on every received packet */
 static volatile bool g_zoom = true;   /* enlarged is the default */
 /* the top DS screen (melonDS, with the top screen picture): 0 1:1, 1 enlarged, 2 full screen */
 static volatile int g_topZoom = 1;
+/* the GBA picture on the top screen (mGBA): 0 1:1 (240x160), 1 enlarged 1.5x (360x240),
+   2 full screen (400x240, stretched) - its own setting, sent in the same bits */
+static volatile int g_gbaZoom = 1;
 /* sound while the PC fast forwards (ZL+ZR, melonDS also ZR); off: muted meanwhile */
 static volatile bool g_ffSound = true;
 static volatile bool g_menuPause = true;   /* the game pauses on the PC while the menu is open */
@@ -4735,7 +4738,16 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
             else if (hi < cur && ++fall >= 4) { cur -= 1; fall = 0; }
         }
         else if (hi > cur) cur += hi - cur > 2 ? 2 : hi - cur;
-        else if (hi < cur) cur -= 1;
+        else if (hi < cur)
+        {
+            /* down a little faster the further off it is (an eighth of the difference, 1-4 ms a
+               picture): after a still picture (few, big pictures - the wait went up to 50 ms)
+               it took 0.7 s of movement at 60 a second to be quick again (log 20.12.) */
+            s32 dn = (cur - hi) / 8;
+            if (dn < 1) dn = 1;
+            if (dn > 4) dn = 4;
+            cur -= dn;
+        }
         /* (a lower cap than the wait had - smooth after the pictures came twice as often;
            only smooth: its cap follows the picture interval, the others' cap is fixed and
            their wait moves as on 06.12.) */
@@ -6062,7 +6074,7 @@ static void inputThread(void* arg)
             p.dsTouchY = dsY;
             p.flags = (dsTouch ? LINK_INPUT_DSTOUCH : 0) | (g_zoom ? LINK_INPUT_ZOOM : 0) |
                       (g_topWant ? LINK_INPUT_TOP : 0) | (bottomOff() ? LINK_INPUT_NOBOTTOM : 0) |
-                      ((u32)g_topZoom << LINK_INPUT_TOPSIZE_SHIFT) |
+                      ((u32)(gbaActive() ? g_gbaZoom : g_topZoom) << LINK_INPUT_TOPSIZE_SHIFT) |
                       (fastFwd ? LINK_INPUT_FASTFWD : 0) | (g_ffSound ? 0 : LINK_INPUT_FFMUTE) |
                       (capture && g_menuPause && g_gameStarted ? LINK_INPUT_MENU : 0);
             p.status = (u32)g_battery | ((u32)g_wifi << 8) | (g_charging ? LINK_STATUS_CHARGING : 0) |
@@ -6615,6 +6627,7 @@ static void loadConfig(void)
         if (sscanf(line, "ffsound=%d", &v) == 1) g_ffSound = v != 0;
         else if (sscanf(line, "menupause=%d", &v) == 1) g_menuPause = v != 0;
         if (sscanf(line, "topzoom=%d", &v) == 1) g_topZoom = v < 0 ? 0 : v > 2 ? 2 : v;
+        if (sscanf(line, "gbazoom=%d", &v) == 1) g_gbaZoom = v < 0 ? 0 : v > 2 ? 2 : v;
         else if (sscanf(line, "videooff=%d", &v) == 1) g_videoOff = v != 0;
         else if (sscanf(line, "shotmode=%d", &v) == 1) g_shotMode = v >= 0 && v < LINK_SHOT_MODES ? v : 0;
         else if (sscanf(line, "statusbar=%d", &v) == 1) g_statusBar = v != 0;
@@ -6696,6 +6709,7 @@ static void saveConfigLocked(void)
     if (!f) return;
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
     fprintf(f, "topzoom=%d\n", g_topZoom);
+    fprintf(f, "gbazoom=%d\n", g_gbaZoom);
     fprintf(f, "ffsound=%d\n", g_ffSound ? 1 : 0);
     fprintf(f, "menupause=%d\n", g_menuPause ? 1 : 0);
     fprintf(f, "videooff=%d\n", g_videoOff ? 1 : 0);
@@ -9281,7 +9295,7 @@ int main(int argc, char** argv)
         }
         bool dsHere = g_connected[0] && (g_gameStarted ? g_client == LINK_CLIENT_MELONDS : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
-        if (dsHere) items[itemCount++] = MI_TOPSIZE;
+        if (dsHere || gbaActive()) items[itemCount++] = MI_TOPSIZE;
         if (videoWanted()) items[itemCount++] = MI_PACE;
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
         /* this 3DS */
@@ -9399,7 +9413,11 @@ int main(int argc, char** argv)
                     break;
                 case MI_GAMES: g_linkMenuOpen = false; g_menuOpen = true; break;
                 case MI_DISPLAY: g_zoom = !g_zoom; break;
-                case MI_TOPSIZE: g_topZoom = (g_topZoom + 1) % 3; saveConfig(); break;
+                case MI_TOPSIZE:
+                    if (gbaActive()) g_gbaZoom = (g_gbaZoom + 1) % 3;
+                    else g_topZoom = (g_topZoom + 1) % 3;
+                    saveConfig();
+                    break;
                 case MI_FFSOUND: g_ffSound = !g_ffSound; saveConfig(); break;
                 case MI_MENUPAUSE: g_menuPause = !g_menuPause; saveConfig(); break;
                 case MI_SHOTMODE:
@@ -9877,8 +9895,13 @@ int main(int argc, char** argv)
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF_TOUCH) : T(S_ON)); break;
                 case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : g_topDark ? T(S_OFF_DARK) : T(S_OFF)); break;
-                case MI_TOPSIZE: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPSIZE),
-                                          g_topZoom == 2 ? T(S_FULLSCREEN) : g_topZoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
+                case MI_TOPSIZE:
+                {
+                    const int z = gbaActive() ? g_gbaZoom : g_topZoom;
+                    snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPSIZE),
+                             z == 2 ? T(S_FULLSCREEN) : z ? T(S_ENLARGED) : T(S_ORIGINAL));
+                    break;
+                }
                 case MI_FFSOUND: snprintf(label, sizeof(label), "%s: %s", T(S_M_FFSOUND), g_ffSound ? T(S_ON) : T(S_OFF)); break;
                 case MI_MENUPAUSE: snprintf(label, sizeof(label), "%s: %s", T(S_M_MENUPAUSE), g_menuPause ? T(S_ON) : T(S_OFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
