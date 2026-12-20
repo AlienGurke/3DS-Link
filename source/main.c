@@ -9725,14 +9725,19 @@ int main(int argc, char** argv)
         /* the emulators: connected or not; the active one (buttons, picture) marked when
            another one is connected too */
         char st[NCLIENTS][40];
+        const char* stCol[NCLIENTS];
         for (int i = 0; i < NCLIENTS; i++)
-            snprintf(st[i], sizeof(st[i]), "%s%s%s", g_connected[i] ? "\x1b[32m" : "\x1b[90m",
-                     g_connected[i] ? T(S_CONNECTED) : T(S_WAITING),
+        {
+            snprintf(st[i], sizeof(st[i]), "%s%s", g_connected[i] ? T(S_CONNECTED) : T(S_WAITING),
                      g_connected[i] && CI(g_client) == i && otherConnected(i) >= 0 ? "*" : "");
-        setLine(4, "%-12s %s\x1b[0m   Azahar: %s", "melonDS:", st[0], st[1]);
-        setLine(5, "%-12s %s%s\x1b[0m   %s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
+            stCol[i] = g_connected[i] ? "\x1b[32m" : "\x1b[90m";
+        }
+        /* two columns: melonDS and Azahar, then mGBA below melonDS; then buttons and picture of
+           the active one */
+        setLine(4, "%-12s %s%-12.12s\x1b[0m %-8s %s%s", "melonDS:", stCol[0], st[0], "Azahar:", stCol[1], st[1]);
+        setLine(5, "%-12s %s%-12.12s\x1b[0m", "mGBA:", stCol[2], st[2]);
+        setLine(6, "%-12s %s%-12.12s\x1b[0m %-8s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
                 in.haveUdpPeer ? T(S_ACTIVE) : "-", T(S_PICTURE), haveVideo ? "\x1b[32m" : "\x1b[90m", haveVideo ? "ok" : "-");
-        setLine(6, "%-12s %s\x1b[0m", "mGBA:", st[2]);
         setLine(7, "\x1b[90m%.49s", xi);
         setLine(8, "\x1b[33m%.49s", status);
         setLine(9, "\x1b[90m%.49s", xi2);
