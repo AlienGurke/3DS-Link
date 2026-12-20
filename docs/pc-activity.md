@@ -1,6 +1,6 @@
-# Spielzeit am PC (Azahar-Link, melonDS-Link)
+# Spielzeit am PC (Azahar-Link, melonDS-Link, mGBA-Link)
 
-Beide Emulatoren schreiben die Spielzeit auf dem PC nach **`%APPDATA%\3DS-Link\`**
+Alle drei Emulatoren schreiben die Spielzeit auf dem PC nach **`%APPDATA%\3DS-Link\`**
 (Linux/macOS: der allgemeine Datenordner, z. B. `~/.local/share/3DS-Link/`).
 Einstellung: Menü 3DS Link > Spielzeit > „Spielzeit auf diesem PC erfassen“ (Standard an).
 
@@ -10,7 +10,7 @@ Einstellung: Menü 3DS Link > Spielzeit > „Spielzeit auf diesem PC erfassen“
   dashboard.html         ← von „Dashboard öffnen“ geschrieben (Dashboard mit allen Daten)
   activity\
     pc-<id>\             ← ein Ordner je PC; nur dieser PC schreibt hinein
-      pc.txt, titles.txt, azahar.bin, melonds.bin
+      pc.txt, titles.txt, azahar.bin, melonds.bin, mgba.bin
     3ds-<Konsolen-ID>\   ← ein Ordner je 3DS (Kopie vom 3DS)
 ```
 
@@ -29,12 +29,13 @@ Ordner öffnen > Spielzeit öffnet `activity\`.
 | `titles.txt` | `Title-ID<TAB>Name` jedes dort gespielten Spiels (Namen ohne 3DS) |
 | `azahar.bin` | Sitzungen in Azahar-Link |
 | `melonds.bin` | Sitzungen in melonDS-Link |
+| `mgba.bin` | Sitzungen in mGBA-Link (GBA-Spiele) |
 | `icons\<Title-ID>.smdh` | Icon eines in Azahar gespielten Spiels (aus dem Spiel, einmal je Titel) |
 | `icons\<Title-ID>.bnr` | Banner eines in melonDS gespielten DS-Spiels (Icon + Namen, die ersten 0x840 Bytes) |
 
 Die Icons bleiben auf deinen Geräten (PC, 3DS, Browser) – sie werden nirgends hochgeladen.
 
-## `azahar.bin` / `melonds.bin`
+## `azahar.bin` / `melonds.bin` / `mgba.bin`
 
 Alles Little Endian. Kopf 16 Bytes: `"3DSLPCPL"`, u32 Version (2), u32 Eintragsgröße (32;
 Version 1 hatte 24 Bytes ohne Konsole – solche Dateien werden beim nächsten Spielstart
@@ -42,10 +43,10 @@ umgewandelt). Danach Einträge, ältester zuerst, nur angehängt:
 
 | Offset | Typ | Inhalt |
 |---|---|---|
-| 0x00 | u64 | Title-ID. DS-Spiele (melonDS): `00048004` + Spielcode als ASCII, erster Buchstabe oben (z. B. `ADAE` → `0004800441444145`) – so trägt sie auch der 3DS ein |
+| 0x00 | u64 | Title-ID. DS-Spiele (melonDS): `00048004` + Spielcode als ASCII, erster Buchstabe oben (z. B. `ADAE` → `0004800441444145`) – so trägt sie auch der 3DS ein. GBA-Spiele (mGBA): wie Advance Menu sie vergibt – `47424100` + Spielcode aus dem ROM-Kopf (0xAC, z. B. `BPEE` → `4742410042504545`), ohne gültigen Code (A–Z, 0–9) `4742412D` + CRC32 des kleingeschriebenen Dateinamens (`<name>.gba`) |
 | 0x08 | u32 | Start, Ortszeit des PCs in Sekunden seit 1.1.2000 (wie der 3DS zählt) |
 | 0x0C | u32 | gespielte Sekunden, ohne Pausen |
-| 0x10 | u32 | Spielcode (nur DS, sonst 0) |
+| 0x10 | u32 | Spielcode (DS und GBA, sonst 0; Advance Menus `gba.bin`: 0) |
 | 0x14 | u16 | Flags: 1 = mit dem 3DS gespielt (die ganze Sitzung verbunden), 2 = normal beendet (fehlt nach einem Absturz) |
 | 0x16 | u16 | reserviert (0) |
 | 0x18 | u64 | mit Flag 1: Konsolen-ID dieses 3DS (0 = unbekannt) |
@@ -55,6 +56,11 @@ umgewandelt). Danach Einträge, ältester zuerst, nur angehängt:
 und der 3DS trägt es in sein eigenes Aktivitätslog ein (3DS- und DS-Spiele). Der PC hält dann
 nichts fest. Ohne 3DS hält der PC die Zeit fest. Kommt der 3DS während des Spielens dazu oder
 geht weg, endet die Sitzung dort und eine neue beginnt.
+
+**GBA-Spiele kommen nie ins Aktivitätslog des 3DS** (es sind keine Titel des 3DS): Für ihre
+Title-IDs antwortet der 3DS auf `LINK_CMD_PLAYING` immer 0, mGBA-Link behält die Sitzung (mit
+dem 3DS: Flag 1 und Konsolen-ID). Auf der GBA-Hardware des 3DS gespielt schreibt Advance Menu
+`3ds-<Konsolen-ID>/gba.bin` (gleiches Format) – das Dashboard führt beides als ein Spiel zusammen.
 
 Nur wenn der 3DS es nicht selbst eintragen kann (ältere 3DS-App, ein Eintrag, der die Prüfung
 nicht bestanden hat), behält der PC die Sitzung mit Flag 1 und der Konsolen-ID – das Dashboard
