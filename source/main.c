@@ -2434,7 +2434,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         r.isNew3DS = isNew ? 1 : 0;
         snprintf(r.name, sizeof(r.name), "%s", isNew ? "New 3DS" : "3DS");
         snprintf(r.lang, sizeof(r.lang), "%s", g_langCodes[g_lang]);
-        r.flags = (videoWanted() ? 0 : LINK_HELLO_VIDEO_OFF) | LINK_HELLO_MGBA;
+        r.flags = (videoWanted() ? 0 : LINK_HELLO_VIDEO_OFF) | LINK_HELLO_MGBA | LINK_HELLO_GBATIME;
         uint32_t ver = (h->len >= 4) ? *(uint32_t*)payload : 0;
         if (ver == LINK_VERSION && g_ownJump != 0)
         {
