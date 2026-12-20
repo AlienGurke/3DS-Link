@@ -9236,22 +9236,30 @@ int main(int argc, char** argv)
         items[itemCount++] = MI_GAMES;
         if (playing && g_tcpConnected) items[itemCount++] = MI_STOP;
         /* backups: of the running game, else of the game selected in the list */
+        /* (DS games: melonDS keeps their backups, GBA games: mGBA - each in its own list) */
         int bakGame = -1;
-        if (g_gameStarted && g_client == LINK_CLIENT_MELONDS && !listIsGba())
+        const FileList* bakList = NULL;
+        if (g_gameStarted && (g_client == LINK_CLIENT_MELONDS || g_client == LINK_CLIENT_MGBA))
         {
-            for (int i = 0; i < g_gameCount && bakGame < 0; i++)
+            bakList = g_client == LINK_CLIENT_MGBA ? &g_gbaList : &g_dsList;
+            for (int i = 0; i < bakList->count && bakGame < 0; i++)
             {
-                size_t l = strlen(g_games[i]);
-                if (l > 4 && strlen(g_currentGame) == l - 4 && strncmp(g_games[i], g_currentGame, l - 4) == 0) bakGame = i;
+                size_t l = strlen(bakList->games[i]);
+                if (l > 4 && strlen(g_currentGame) == l - 4 && strncmp(bakList->games[i], g_currentGame, l - 4) == 0) bakGame = i;
             }
         }
-        else if (g_tab == 0 && (g_client != LINK_CLIENT_MELONDS || !g_gameStarted) && menuCursor >= 0 && menuCursor < g_gameCount) bakGame = menuCursor;
+        else if ((g_tab == 0 || g_tab == 2) && (g_client != CLIENT_OF(g_tab) || !g_gameStarted) && menuCursor >= 0 && menuCursor < g_gameCount)
+        {
+            bakList = g_fl;
+            bakGame = menuCursor;
+        }
+        const int bakCi = bakList == &g_gbaList ? 2 : 0;
         /* Azahar: the game selected in the 3DS tab, while none runs (its save is in use then) */
         int bakLib = -1;
         bool azRuns = native ? g_gameStarted : g_saved[1].started;
         if (!azRuns && g_tab == 1 && menuCursor >= 0 && menuCursor < g_libCount && g_lib[menuCursor].path) bakLib = menuCursor;
         if (g_tab == 1) bakGame = -1;   /* the 3DS list: Azahar's backups */
-        if (bakGame >= 0 && g_connected[0] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
+        if (bakGame >= 0 && g_connected[bakCi] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         /* screenshot: melonDS and Azahar (both save it on the PC) */
         if (playing && g_tcpConnected) items[itemCount++] = MI_SHOT;
@@ -9439,11 +9447,12 @@ int main(int argc, char** argv)
                 case MI_BACKUPS:
                     GLOCK();
                     if (bakLib >= 0) snprintf(g_bakRom, sizeof(g_bakRom), "%s", g_lib[bakLib].path);
-                    else snprintf(g_bakRom, sizeof(g_bakRom), "%.100s/%.150s", listDir(), g_games[bakGame]);
+                    else snprintf(g_bakRom, sizeof(g_bakRom), "%.100s/%.150s", bakList == &g_gbaList ? GBA_DIR : g_romDir,
+                                  bakList->games[bakGame]);
                     g_bakCount = 0;
                     g_bakCursor = 0;
                     g_bakWaiting = true;
-                    g_bakClient = bakLib >= 0 ? 1 : 0;   /* 3DS tab: Azahar, else melonDS */
+                    g_bakClient = bakLib >= 0 ? 1 : bakCi;   /* 3DS tab: Azahar, GBA: mGBA, else melonDS */
                     g_haveBakReqEv = (u8)(1u << g_bakClient);
                     GUNLOCK();
                     g_linkMenuOpen = false;
@@ -9873,7 +9882,7 @@ int main(int argc, char** argv)
                     if (bakLib >= 0) utf8ToCp437(nm, sizeof(nm), g_lib[bakLib].name);
                     else
                     {
-                        utf8ToCp437(nm, sizeof(nm), bakGame >= 0 ? g_games[bakGame] : "");
+                        utf8ToCp437(nm, sizeof(nm), bakGame >= 0 && bakList ? bakList->games[bakGame] : "");
                         if (strlen(nm) > 4) nm[strlen(nm) - 4] = 0;
                     }
                     snprintf(label, sizeof(label), "%s: %.26s", T(S_M_BACKUPS), nm);
