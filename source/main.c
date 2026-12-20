@@ -859,7 +859,14 @@ static int g_pcDelIdx = -1;               /* the PC whose play time is to be del
 static bool g_playLog = true;
 static volatile u8 g_playLogFailed = 0;
 static volatile u64 g_playingTid[NCLIENTS] = { 0, 0, 0 };   /* LINK_CMD_PLAYING of each emulator */
-static u8 playKind(u64 tid) { return (tid >> 32) == 0x00048004ull ? 2 : 1; }
+/* GBA games (mGBA): the title IDs Advance Menu gives them - "GBA\0" + game code, or "GBA-" +
+   crc32 of the file name. They are no titles of this 3DS and never go into its Activity Log
+   (only into our own logs: gba.bin by Advance Menu, mgba.bin on the PC). */
+static bool isGbaTid(u64 tid) { u32 hi = (u32)(tid >> 32); return hi == 0x47424100u || hi == 0x4742412Du; }
+/* the kind of game, for g_playLogFailed: 1 3DS, 2 DS, 4 GBA (never noted) */
+static u8 playKind(u64 tid) { return isGbaTid(tid) ? 4 : (tid >> 32) == 0x00048004ull ? 2 : 1; }
+/* this 3DS notes the game in its Activity Log itself (else the PC counts it) */
+static bool playLogged(u64 tid) { return tid != 0 && g_playLog && playKind(tid) != 4 && !(g_playLogFailed & playKind(tid)); }
 /* play time exchange with the PCs (docs/pc-activity.md): which PCs are "mine" (their play
    time comes along, and with g_copyToPc everything goes to them) or someone else's (nothing
    is exchanged). Kept in sdmc:/3ds/3DS-Link/pcs.txt (outside "activity": not copied). */
@@ -3659,7 +3666,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         u64 tid;
         memcpy(&tid, payload, 8);
         g_playingTid[*ci] = tid;
-        u32 logs = (tid != 0 && g_playLog && !(g_playLogFailed & playKind(tid))) ? 1 : 0;
+        u32 logs = playLogged(tid) ? 1 : 0;   /* GBA: 0, the PC records it */
         return sendResponse(fd, h, LINK_OK, &logs, 4);
     }
 
@@ -8846,7 +8853,7 @@ int main(int argc, char** argv)
                     if (!tid && g_client == LINK_CLIENT_AZAHAR)
                         for (int i = 0; i < g_libCount; i++)
                             if (g_lib[i].tid && strcmp(g_lib[i].name, g_currentGame) == 0) { tid = g_lib[i].tid; break; }
-                    if (tid && (g_playLogFailed & playKind(tid))) tid = 0;
+                    if (tid && !playLogged(tid)) tid = 0;   /* (GBA games never) */
                 }
                 /* The connection gone (the lid closed, the WiFi away): the game is not over -
                    it stays noted as running for up to 5 minutes, and nothing is noted if the
