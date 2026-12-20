@@ -218,6 +218,7 @@ enum StrId
     S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
     S_ONLY_3DS,
     S_TAB_GBA, S_NEED_MGBA, S_NO_GBA,
+    S_M_GBASIZE, S_HINT_CSTICK_GBA,
     S_COUNT
 };
 
@@ -270,6 +271,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
         "Only on this 3DS - not in Azahar's game list",
         "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
+        "GBA size", "C-stick: down = games, up = GBA size",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -320,6 +322,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
         "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
         "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
+        "GBA-Größe", "C-Stick: runter = Spiele, hoch = GBA-Größe",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -354,6 +357,7 @@ static const char* const g_strKeys[] = {
     "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
     "only_3ds",
     "tab_gba", "need_mgba", "no_gba",
+    "menu_gba_size", "hint_cstick_gba",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
@@ -5921,7 +5925,12 @@ static void inputThread(void* arg)
         bool capture = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen || dialog;
         /* with a 3DS game (Azahar) the C-stick belongs to the game */
         bool native = NATIVE();
-        if ((down & KEY_CSTICK_UP) && !dialog && !native) g_zoom = !g_zoom;
+        if ((down & KEY_CSTICK_UP) && !dialog && !native)
+        {
+            /* (with a GBA game: its size on the top screen - the bottom screen is dark) */
+            if (gbaActive()) g_gbaZoom = (g_gbaZoom + 1) % 3;   /* (saved by the main loop) */
+            else g_zoom = !g_zoom;
+        }
         if ((down & KEY_CSTICK_DOWN) && !dialog && !native)
         {
             if (!g_menuOpen) { g_menuOpen = true; g_linkMenuOpen = false; g_bakOpen = false; g_clockOpen = false; g_timeOpen = false; }
@@ -8767,6 +8776,11 @@ int main(int argc, char** argv)
             sizeShow != lastSizeShow)
             redrawBoth = 2;
         if (zoom != savedZoom) { saveConfig(); savedZoom = zoom; }
+        {
+            static int savedGbaZoom = -1;
+            if (savedGbaZoom < 0) savedGbaZoom = g_gbaZoom;
+            if (g_gbaZoom != savedGbaZoom) { saveConfig(); savedGbaZoom = g_gbaZoom; }
+        }
         lastVideoFrames = g_videoFrames;
         lastZoom = zoom;
         lastSizeShow = sizeShow;
@@ -9284,7 +9298,7 @@ int main(int argc, char** argv)
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         /* screenshot: melonDS and Azahar (both save it on the PC) */
         if (playing && g_tcpConnected) items[itemCount++] = MI_SHOT;
-        items[itemCount++] = MI_SHOTMODE;
+        if (!gbaActive()) items[itemCount++] = MI_SHOTMODE;   /* (GBA: one screen only) */
         /* picture: both screens (3DS games from Azahar, DS games from melonDS); the DS sizes
            only where DS games are - melonDS runs one, or the DS list is open */
         if (!gbaActive())
@@ -9898,7 +9912,7 @@ int main(int argc, char** argv)
                 case MI_TOPSIZE:
                 {
                     const int z = gbaActive() ? g_gbaZoom : g_topZoom;
-                    snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPSIZE),
+                    snprintf(label, sizeof(label), "%s: %s", gbaActive() ? T(S_M_GBASIZE) : T(S_M_TOPSIZE),
                              z == 2 ? T(S_FULLSCREEN) : z ? T(S_ENLARGED) : T(S_ORIGINAL));
                     break;
                 }
@@ -10100,7 +10114,7 @@ int main(int argc, char** argv)
         }
 
         setLine(28, "\x1b[90m%s", T(S_HINT_MENU));
-        setLine(29, "\x1b[90m%s", isNew3DS && !native ? T(S_HINT_CSTICK) : "");
+        setLine(29, "\x1b[90m%s", isNew3DS && !native ? T(gbaActive() ? S_HINT_CSTICK_GBA : S_HINT_CSTICK) : "");
         setLine(30, "\x1b[90m%s", anyConnected() ? "" : T(S_HINT_CONNECT));
 
         /* HOME: in the 3DS Link menu (its pages, a question) the system's own way to the HOME
