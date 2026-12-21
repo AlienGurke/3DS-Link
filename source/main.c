@@ -1706,6 +1706,39 @@ static bool isGameTitle(u64 tid)
     return unique < 0xF0000u;
 }
 
+/* the next word of a title (UTF-16, max characters) from *pos on: its start, *len its length
+   (0: no more) */
+static const u16* titleWord(const u16* t, int max, int* pos, int* len)
+{
+    int i = *pos;
+    while (i < max && (t[i] == ' ' || t[i] == '\n' || t[i] == '\r' || t[i] == '\t')) i++;
+    int a = i;
+    while (i < max && t[i] && t[i] != ' ' && t[i] != '\n' && t[i] != '\r' && t[i] != '\t') i++;
+    *pos = i;
+    *len = i - a;
+    return t + a;
+}
+
+/* is the long title the short one in full? The short one is often cut down ("Pokemon Blaue",
+   the long one "Pokemon\nBlaue Edition"): it has all words of the short one, in order, and is
+   not too long. Not a description ("FBI - Open source title manager"). As Azahar-Link does it
+   (SMDH::GetDisplayTitle). */
+static bool longTitleIsName(const u16* shortT, const u16* longT)
+{
+    int sp = 0, lp = 0, sl, ll, sWords = 0, lWords = 0, dashes = 0, chars = 0;
+    for (const u16* w; (w = titleWord(shortT, 0x40, &sp, &sl)), sl; sWords++)
+        if (sl == 1 && *w == '-') dashes--;
+    sp = 0;
+    const u16* sw = titleWord(shortT, 0x40, &sp, &sl);
+    for (const u16* w; (w = titleWord(longT, 0x80, &lp, &ll)), ll; lWords++)
+    {
+        if (ll == 1 && *w == '-') dashes++;
+        chars += ll + 1;
+        if (sl && sl == ll && memcmp(sw, w, (size_t)ll * 2) == 0) sw = titleWord(shortT, 0x40, &sp, &sl);
+    }
+    return sWords > 0 && lWords > sWords && !sl && dashes <= 0 && chars - 1 <= 60;
+}
+
 /* the name of an installed title from its icon data (SMDH in the ExeFS), in the app's
    language (English if empty). The title's content archive gives the ExeFS as the system
    reads it. */
@@ -1730,11 +1763,14 @@ static bool readTitleName(u64 tid, FS_MediaType media, char* out, size_t size)
         for (int l = 0; l < 3 && !ok; l++)
         {
             const u16* t = (const u16*)(buf + 8 + langs[l] * 0x200);
+            int max = 0x40;
+            if (longTitleIsName(t, t + 0x40)) { t += 0x40; max = 0x80; }
             size_t o = 0;
-            for (int i = 0; i < 0x40 && t[i] && o + 4 < size; i++)
+            for (int i = 0; i < max && t[i] && o + 4 < size; i++)
             {
                 u16 c = t[i];
-                if (c == '\n') c = ' ';
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                if (c == ' ' && max == 0x80 && (!o || out[o - 1] == ' ')) continue;
                 if (c < 0x80) out[o++] = (char)c;
                 else if (c < 0x800) { out[o++] = (char)(0xC0 | (c >> 6)); out[o++] = (char)(0x80 | (c & 0x3F)); }
                 else { out[o++] = (char)(0xE0 | (c >> 12)); out[o++] = (char)(0x80 | ((c >> 6) & 0x3F)); out[o++] = (char)(0x80 | (c & 0x3F)); }
@@ -1747,6 +1783,7 @@ static bool readTitleName(u64 tid, FS_MediaType media, char* out, size_t size)
     return ok;
 }
 
+#define TITLES_HEAD "names 2"   /* titles.txt: first line */
 static void readInstalled(void)
 {
     /* its own buffer: two emulators' server threads can ask at the same time */
@@ -1797,7 +1834,9 @@ static void readInstalled(void)
         if (text)
         {
             GLOCK();
-            char* line = text;
+            /* (the first line says how the names were made: a file from before the full names
+               - "Pokemon Blaue" - is not used, the names are read once more) */
+            char* line = strncmp(text, TITLES_HEAD, strlen(TITLES_HEAD)) == 0 ? text : NULL;
             while (line && *line && g_instGameCount < MAX_INSTGAMES)
             {
                 char* next = strchr(line, '\n');
@@ -1865,6 +1904,7 @@ static void readInstalled(void)
         FILE* f = fopen("sdmc:/3ds/3DS-Link/titles.txt.new", "w");
         if (f)
         {
+            fprintf(f, "%s\n", TITLES_HEAD);
             for (int k = 0; k < ng; k++)
                 if (games[k].media == MEDIATYPE_SD)
                     fprintf(f, "%016llX\t%s\n", (unsigned long long)games[k].tid, games[k].name);
