@@ -1111,6 +1111,8 @@ static volatile u32 g_rotEpoch[ROT_SLOTS];
    that does not change then never came) */
 static volatile u32 g_vidKeyEpoch = 1;
 #define VID_KEY_WANTED() (g_vidKeyEpoch != g_vidEpoch)
+/* another emulator is the active one: the decoder starts anew with its first key frame */
+static volatile bool g_mvdOtherClient = false;
 /* main loop: the session whose pictures it shows, and whether one of it is on the screen */
 static u32 g_picEpoch = 0;
 static bool g_picValid = false;
@@ -1339,6 +1341,9 @@ static bool mvdResize(int h, bool otherStream)
                                 (u32*)g_mvdOut, (u32*)g_mvdOut);
     g_mvdHeight = h;
     g_mvdSkipOut = true;
+    /* the picture after this one is the first one shown: a key frame is asked for until one is in
+       the ring (the PC's second one may be this one already, if its first was lost) */
+    g_vidKeyEpoch = 0;
     return true;
 }
 
@@ -1373,6 +1378,7 @@ static void switchActive(u32 client)
     g_keepAwake = g_keepAwakeOf[n];
     GUNLOCK();
     setVideoGeometry(client);
+    g_mvdOtherClient = true;
     g_h264Reset = true;
     g_rxReset = g_tpRestart = g_rxNewest = true;
     g_lastVideoTime = 0;
@@ -5000,12 +5006,12 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
     return cur > rel ? now + (u64)(cur - rel) : now;
 }
 
-/* The stream's own parameters (SPS) the decoder works with. The emulators encode at other rates
-   and so with another level in it. Crash dump 7 of 22.12. (Azahar, then melonDS with the same
-   picture size in one run): given another SPS the decoder does not finish the first key frame
-   (it wants it once more), took the 17 bytes of the next SPS for the rest of it and read
-   3692 bytes less than none - up to the end of its memory. So with another SPS it is restarted,
-   as for another picture size. */
+/* The stream's own parameters (SPS) the decoder works with. Another emulator, another rate or
+   another OpenH264 make another one. Crash dump 7 of 22.12. (Azahar, then melonDS with the same
+   picture size in one run): the decoder (mvd) took what it had read of the NAL unit before
+   (3709 bytes) for the 17 bytes of the next one - an SPS -, was left with -3692 bytes and read
+   on to the end of its memory. So with another SPS or another emulator it is restarted, as for
+   another picture size. */
 static u8 g_mvdSps[64];
 static u32 g_mvdSpsLen = 0;
 /* the SPS of the frame in g_h264Buf (NULL: none) */
@@ -5034,7 +5040,7 @@ static bool h264Decode(u32 size)
     const u8* sps = g_h264Key ? h264Sps(size, &spsLen) : NULL;
     if (sps && spsLen > sizeof(g_mvdSps)) spsLen = sizeof(g_mvdSps);
     const bool otherStream = sps && g_mvdSpsLen != 0 &&
-                             (spsLen != g_mvdSpsLen || memcmp(sps, g_mvdSps, spsLen) != 0);
+                             (g_mvdOtherClient || spsLen != g_mvdSpsLen || memcmp(sps, g_mvdSps, spsLen) != 0);
     if (height != g_mvdHeight || otherStream)
     {
         /* another size: only from a key frame on (the PC starts with one) */
@@ -5042,6 +5048,7 @@ static bool h264Decode(u32 size)
     }
     if (sps)
     {
+        g_mvdOtherClient = false;
         memcpy(g_mvdSps, sps, spsLen);
         g_mvdSpsLen = spsLen;
     }
@@ -7110,8 +7117,10 @@ static void jumpText(char* out, size_t n, s64 seconds)
 {
     int days = (int)(seconds / 86400);
     int hours = (int)(seconds % 86400 / 3600);
-    if (hours != 0 && days == 0) snprintf(out, n, "%+d h", hours);
-    else snprintf(out, n, T(days == 1 || days == -1 ? S_C_DAY : S_C_DAYS), days);
+    if (hours != 0 && days == 0) { snprintf(out, n, "%+d h", hours); return; }
+    snprintf(out, n, T(days == 1 || days == -1 ? S_C_DAY : S_C_DAYS), days);
+    const size_t len = strlen(out);
+    if (hours != 0 && len < n) snprintf(out + len, n - len, " %d h", hours < 0 ? -hours : hours);
 }
 
 static int archiveSync(void);
