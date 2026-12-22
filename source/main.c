@@ -1906,7 +1906,7 @@ static void readInstalled(void)
         /* no answer now (the HOME Menu has the service): the list stays as it was */
         free(ids);
         free(med);
-        if (!g_svcClosing) g_instWanted = true;
+        g_instWanted = true;   /* (the state thread waits while the HOME Menu is there) */
         return;
     }
     /* the games among them, with names: known ones from before, new ones read (once each) */
@@ -2016,7 +2016,7 @@ static void readInstalled(void)
     g_instGen++;
     GUNLOCK();
     if (ok && !cut) snprintf(namesHow, sizeof(namesHow), "%s", how);
-    if (cut && !g_svcClosing) g_instWanted = true;
+    if (cut) g_instWanted = true;
     if (cacheNew && ok && !(anew && cut))
     {
         /* (written as .new and swapped, like the settings) */
@@ -2641,10 +2641,11 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             if (t_connSlot >= 0) g_slotCi[t_connSlot] = *ci;
             g_connected[*ci] = true;
             LightLock_Unlock(&g_slotLock);
-            /* a game picked here that this emulator had fetched already: it knows nothing of it
-               any more (started anew) - no waiting for it. (If it still starts it, it says so) */
+            /* a game picked here that this emulator had fetched long ago: it knows nothing of it
+               any more (started anew) - no waiting for it. (Within the first 30 s it may just
+               have connected again while it gets the game: that one still starts) */
             GLOCK();
-            if (!(g_haveEvent & (1u << *ci)))
+            if (!(g_haveEvent & (1u << *ci)) && osGetTime() - g_launchAt > 30000)
             {
                 if (client == g_client) g_launchPending = false;
                 else g_saved[*ci].pending = false;
@@ -7335,7 +7336,7 @@ static void playLogTick(bool on, u64 gameTid)
     bool ok = true;
     if (g_playLogOpen)
     {
-        g_noteAt = g_playEndAt;   /* (the connection went and did not come back: then) */
+        if (g_playEndAt) g_noteAt = g_playEndAt;   /* (the connection went and did not come back: then) */
         ok = playNote(PLAY_EXIT, g_playLogOpen, NULL);
         if (self) playNote(PLAY_JUMP_TO, self, NULL);
         g_noteAt = 0;
@@ -7385,7 +7386,8 @@ static void playLogThread(void* arg)
             g_homeNote = false;
             u64 at = g_homeAt, back = g_homeBackAt;
             g_homeAt = 0;
-            if (g_playLog && g_playLogOpen && back > at && back / 60000 != at / 60000)
+            /* (not while the connection is gone: the game may have ended before - see g_playEndAt) */
+            if (g_playLog && g_playLogOpen && !g_playEndAt && back > at && back / 60000 != at / 60000)
             {
                 g_noteAt = at;
                 playNote(PLAY_LEAVE, g_playLogOpen, NULL);
@@ -7434,8 +7436,8 @@ static void playLogWant(u64 tid)
 /* before the app ends: the thread done (the last note then in the main thread) */
 static void playLogStopThread(void)
 {
+    g_playQuit = true;   /* (playNote never waits any more) */
     if (!g_playThread) return;
-    g_playQuit = true;
     LightEvent_Signal(&g_playEvent);
     threadJoin(g_playThread, U64_MAX);
     threadFree(g_playThread);
