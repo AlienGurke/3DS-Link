@@ -365,6 +365,7 @@ static const char* const g_strKeys[] = {
     "tab_gba", "need_mgba", "no_gba",
     "menu_gba_size", "hint_cstick_gba",
     "m_names", "names_full", "names_short",
+    "network_stuck",
 };
 /* a key per text (the build stops if one is missing - a missing one crashed the app at start) */
 _Static_assert(sizeof(g_strKeys) / sizeof(g_strKeys[0]) == S_COUNT, "a text without a key");
