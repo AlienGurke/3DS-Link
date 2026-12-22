@@ -1711,37 +1711,109 @@ static bool isGameTitle(u64 tid)
     return unique < 0xF0000u;
 }
 
-/* the next word of a title (UTF-16, max characters) from *pos on: its start, *len its length
-   (0: no more) */
-static const u16* titleWord(const u16* t, int max, int* pos, int* len)
+/* a word of a title, ready for comparing */
+typedef struct
 {
-    int i = *pos;
-    while (i < max && (t[i] == ' ' || t[i] == '\n' || t[i] == '\r' || t[i] == '\t')) i++;
-    int a = i;
-    while (i < max && t[i] && t[i] != ' ' && t[i] != '\n' && t[i] != '\r' && t[i] != '\t') i++;
-    *pos = i;
-    *len = i - a;
-    return t + a;
+    u16 t[0x80];       /* small letters (A-Z), without TM/(R) and the marks at its end */
+    int len;
+    bool caps;         /* only A-Z ("SMD") */
+    bool dash;         /* a dash on its own */
+    bool dots, colon;  /* ended with dots ("Paper...") / with a colon */
+    bool small;        /* begins with a-z */
+} TitleWord;
+
+/* a title in words; returns their number, *chars its length on one line */
+static int titleWords(const u16* t, int max, TitleWord* w, int maxWords, int* chars)
+{
+    int n = 0;
+    *chars = 0;
+    for (int i = 0; i < max && t[i] && n < maxWords; )
+    {
+        if (t[i] == ' ' || t[i] == '\n' || t[i] == '\r' || t[i] == '\t') { i++; continue; }
+        TitleWord* o = &w[n++];
+        memset(o, 0, sizeof(*o));
+        if (*chars) (*chars)++;
+        o->caps = true;
+        o->small = t[i] >= 'a' && t[i] <= 'z';
+        for (; i < max && t[i] && t[i] != ' ' && t[i] != '\n' && t[i] != '\r' && t[i] != '\t'; i++)
+        {
+            (*chars)++;
+            if (t[i] == 0x2122 || t[i] == 0xAE) continue;
+            o->t[o->len++] = t[i];
+        }
+        o->dash = o->len == 1 && (o->t[0] == '-' || o->t[0] == 0x2013);
+        while (o->len)
+        {
+            u16 e = o->t[o->len - 1];
+            if (e == '.' || e == 0x2026) o->dots = true;
+            else if (e == ':') o->colon = true;
+            else if (e != ',') break;
+            o->len--;
+        }
+        for (int k = 0; k < o->len; k++)
+        {
+            if (o->t[k] >= 'A' && o->t[k] <= 'Z') o->t[k] += 32;
+            else o->caps = false;
+        }
+    }
+    return n;
 }
 
-/* is the long title the short one in full? The short one is often cut down ("Pokemon Blaue",
-   the long one "Pokemon\nBlaue Edition"): it has all words of the short one, in order, and is
-   not too long. Not a description ("FBI - Open source title manager"). As Azahar-Link does it
-   (SMDH::GetDisplayTitle). */
+static bool titleAnd(const TitleWord* w)   /* "&", "and", "und"... */
+{
+    static const char* const ands[] = { "&", "and", "und", "et", "e", "y" };
+    for (size_t i = 0; i < sizeof(ands) / sizeof(ands[0]); i++)
+    {
+        int k = 0;
+        while (k < w->len && ands[i][k] && w->t[k] == (u16)ands[i][k]) k++;
+        if (k == w->len && !ands[i][k]) return true;
+    }
+    return false;
+}
+
+/* is the long title the short one in full? The short one is often cut down: "Pokemon Blaue" -
+   "Pokemon\nBlaue Edition", "Mario & Luigi: Paper..." - "Mario & Luigi: Paper Jam Bros.",
+   "Pokemon SMD" - "Pokemon\nSuper Mystery Dungeon". Every word of the short one has to be in the
+   long one, in order - whole, its beginning, or the first letters of several. Not a description
+   ("FBI - Open source title manager"), at most 60 characters. The same rule as in Azahar-Link
+   (SMDH::GetDisplayTitle) and Dashboard-Link (fullName). */
 static bool longTitleIsName(const u16* shortT, const u16* longT)
 {
-    int sp = 0, lp = 0, sl, ll, sWords = 0, lWords = 0, dashes = 0, chars = 0;
-    for (const u16* w; (w = titleWord(shortT, 0x40, &sp, &sl)), sl; sWords++)
-        if (sl == 1 && *w == '-') dashes--;
-    sp = 0;
-    const u16* sw = titleWord(shortT, 0x40, &sp, &sl);
-    for (const u16* w; (w = titleWord(longT, 0x80, &lp, &ll)), ll; lWords++)
+    enum { WORDS = 24 };
+    TitleWord* w = (TitleWord*)malloc(sizeof(TitleWord) * WORDS * 2);
+    if (!w) return false;
+    TitleWord* a = w;
+    TitleWord* b = w + WORDS;
+    int chars, shortChars, dashes = 0, j = 0;
+    int na = titleWords(shortT, 0x40, a, WORDS, &shortChars), nb = titleWords(longT, 0x80, b, WORDS, &chars);
+    for (int i = 0; i < na; i++) dashes -= a[i].dash;
+    for (int i = 0; i < nb; i++) dashes += b[i].dash;
+    bool ok = na > 0 && nb > 0 && dashes <= 0 && chars <= 60, cut = false;
+    for (int i = 0; i < na && ok; i++)
     {
-        if (ll == 1 && *w == '-') dashes++;
-        chars += ll + 1;
-        if (sl && sl == ll && memcmp(sw, w, (size_t)ll * 2) == 0) sw = titleWord(shortT, 0x40, &sp, &sl);
+        const TitleWord* x = &a[i];
+        if (x->dash) continue;
+        if (!x->len) { cut = true; continue; }
+        int hit = 0;
+        for (; j < nb && !hit; j += hit ? hit : 1)
+        {
+            const TitleWord* y = &b[j];
+            const bool begins = y->len >= x->len && memcmp(y->t, x->t, sizeof(u16) * (size_t)x->len) == 0;
+            if ((begins && y->len == x->len) || (titleAnd(x) && titleAnd(y))) hit = 1;
+            else if (begins && (x->dots || (x->caps && x->len >= 3))) { hit = 1; cut = true; }
+            else if (x->caps && x->len >= 2 && x->len <= 5 && j + x->len <= nb)
+            {
+                int k = 0;
+                while (k < x->len && b[j + k].len && b[j + k].t[0] == x->t[k]) k++;
+                if (k == x->len) { hit = k; cut = true; }
+            }
+            /* ("Checkpoint: save manager": a description) */
+            if (hit == 1 && y->colon && !x->colon && j + 1 < nb && b[j + 1].small) { ok = false; break; }
+        }
+        if (!hit) ok = false;
     }
-    return sWords > 0 && lWords > sWords && !sl && dashes <= 0 && chars - 1 <= 60;
+    free(w);
+    return ok && (nb > na || cut);
 }
 
 /* the name of an installed title from its icon data (SMDH in the ExeFS), in the app's
@@ -1824,7 +1896,7 @@ static void readInstalled(void)
        with a file from before the full names */
     static char namesHow[32] = "";   /* of the names in g_instGames (under g_instLock) */
     char how[32];
-    snprintf(how, sizeof(how), "names 2 %s %s", g_fullNames ? "full" : "short", g_lang == LANG_DE ? "de" : "en");
+    snprintf(how, sizeof(how), "names 3 %s %s", g_fullNames ? "full" : "short", g_lang == LANG_DE ? "de" : "en");
     bool cut = false;                /* stopped in between (HOME Menu, sleep): again later */
     if (!cacheRead)
     {
