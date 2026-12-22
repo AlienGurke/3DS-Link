@@ -635,6 +635,8 @@ static bool socDrain(u32 ms)
 /* The server threads' connections: which socket service generation each was accepted in
    (g_slotFd, g_slotGen are defined further down) */
 #define SERVER_SLOTS 4   /* one per emulator + one for a reconnect */
+static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1, -1 };   /* the emulator (CI) on each connection */
+static LightLock g_slotLock;                                       /* the connections' table (see slotClose) */
 static volatile int g_slotFd[SERVER_SLOTS];
 static volatile u32 g_slotGen[SERVER_SLOTS];
 
@@ -2112,12 +2114,7 @@ static void takeLibrary(char* text)
 /* where the game of the question "start another game?" is in its list now (-1: gone) */
 static int switchIdx(void)
 {
-    if (g_switchTab == 1)
-    {
-        for (int i = 0; i < g_libCount; i++)
-            if (g_lib[i].path && strcmp(g_lib[i].path, g_switchKey) == 0) return i;
-        return -1;
-    }
+    if (g_switchTab == 1) return findLib(g_switchKey);
     const FileList* l = g_switchTab == 2 ? &g_gbaList : &g_dsList;
     for (int i = 0; i < l->count; i++)
         if (strcmp(l->games[i], g_switchKey) == 0) return i;
@@ -4125,12 +4122,10 @@ static int openUdpSocket(u16 port, int rcvbuf)
 static LightLock g_cmdLock;
 static LightLock g_acceptLock;
 static volatile int g_slotFd[SERVER_SLOTS] = { -1, -1, -1, -1 };
-static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1, -1 };
 /* who closes a connection: g_slotLock guards g_slotFd. Whoever takes the fd out (sets -1)
    closes it - the server thread when the connection ends, or the main thread before the socket
    service restarts (a socket closed after the restart could hit a new socket with the same
    number). Nothing else is done under this lock. */
-static LightLock g_slotLock;
 
 /* takes the connection of `slot` out and closes it (if it is still `fd`; -1: whatever is there) */
 static void slotClose(int slot, int fd)
