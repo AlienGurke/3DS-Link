@@ -275,7 +275,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
         "GBA size", "C-stick: down = games, up = GBA size",
         "3DS game names", "full", "short",
-        "The 3DS's network hangs: restart the 3DS",
+        "Network hangs: wait, else restart the 3DS",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -328,7 +328,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
         "GBA-Größe", "C-Stick: runter = Spiele, hoch = GBA-Größe",
         "Namen der 3DS-Spiele", "voll", "kurz",
-        "Netzwerk des 3DS hängt: 3DS neu starten",
+        "Netzwerk hängt: warten, sonst 3DS neu starten",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -602,8 +602,17 @@ static bool socEnter(int who, const char* what)
     }
     return true;
 }
+/* (check log) the longest pass of the buttons' thread and the weakest WiFi of the last
+   minute: a gap in the packets with short passes is the WiFi, with a long one the 3DS */
+static volatile u32 g_socInputMax = 0;
+static volatile u8 g_wifiMin = 255;
 static void socLeave(int who)
 {
+    if (who == SOCW_INPUT && g_socDepth[who] == 1 && g_socSince[who])
+    {
+        u64 took = osGetTime() - g_socSince[who];
+        if (took < 600000 && took > g_socInputMax) g_socInputMax = (u32)took;
+    }
     if (who >= 0 && who < SOCW_COUNT && g_socDepth[who] > 0 && --g_socDepth[who] == 0) { g_socSince[who] = 0; g_socDone[who]++; }
     __atomic_sub_fetch(&g_socIn, 1, __ATOMIC_SEQ_CST);
 }
@@ -5476,6 +5485,10 @@ static void h264Packet(const LinkFramePacket* fp, const u8* data, size_t avail)
             /* the picture timing (which setting, the wait it uses now, the PC's picture
                interval; how often the ring was full, the lock moved earlier, the timing
                started over) - to tell the settings apart in later logs */
+            playCheckLog("network: longest pass of the buttons' thread %lu ms, WiFi strength at least %d of 3\n",
+                         (unsigned long)g_socInputMax, g_wifiMin <= 3 ? (int)g_wifiMin : -1);
+            g_socInputMax = 0;
+            g_wifiMin = 255;
             playCheckLog("video: picture timing %s, wait %ld ms, pictures %lu ms apart; ring full %lu, moved earlier %lu, "
                          "started over %lu, dropped (ring) %lu\n", g_smoothPic ? "smooth" : g_fastPic ? "fast" : "even",
                          (long)g_rotWaitNow, (unsigned long)g_rotIvl, (unsigned long)g_rotQueueFull,
@@ -8296,6 +8309,7 @@ static void readConsoleState(bool battery)
     }
     u8 w = osGetWifiStrength();
     g_wifi = w <= 3 ? w : 255;
+    if (g_wifi < g_wifiMin) g_wifiMin = g_wifi;
 }
 
 /* connected to the WiFi access point (ac service, opened only for asking) */
