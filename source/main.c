@@ -1707,7 +1707,7 @@ static int findLibKey(const char* key)
 static int findLib(const char* path)
 {
     for (int i = 0; i < g_libCount; i++)
-        if (strcmp(g_lib[i].path, path) == 0) return i;
+        if (g_lib[i].path && strcmp(g_lib[i].path, path) == 0) return i;   /* (none: only on this 3DS) */
     return -1;
 }
 
