@@ -236,7 +236,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A / B to choose", "PC = copied to the PC", "WiFi", "data", "Waiting:", "English",
         "Bottom screen picture", "on", "off", "End the game on the PC",
         "Still running in melonDS:", "Continue playing", "Game list",
-        "Progress since the last in-game save will be lost.", "Start", "Back",
+        "Progress since the last save will be lost.", "Start", "Back",
         "End the game in melonDS?", "End the game", "Quit 3DS Link?",
         "melonDS pauses the game until you connect again.", "A save is being written right now!",
         "Quit", "Ending the game...", "Start another game?",
@@ -266,7 +266,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "No PC yet - it is asked when one connects", "A change  X delete its play time  B back",
         "New PC: %s", "Exchange play time with this PC?", "Yes, my PC (take play time along)",
         "No, someone else's PC (only play)", "Ask later",
-        "Delete the play time of this PC?", "%s: from the SD card, then it exchanges nothing",
+        "Delete the play time of this PC?", "From the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
@@ -288,12 +288,12 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "PC = schon auf dem PC", "WLAN", "Daten", "Wartet:", "Deutsch",
         "Bild unten", "an", "aus", "Spiel am PC beenden",
         "In melonDS läuft noch:", "Weiterspielen", "Spieleliste",
-        "Fortschritt seit dem letzten Speichern im Spiel geht verloren.", "Starten", "Zurück",
+        "Nicht Gespeichertes im Spiel geht verloren.", "Starten", "Zurück",
         "Spiel in melonDS beenden?", "Spiel beenden", "3DS Link beenden?",
-        "melonDS pausiert das Spiel, bis du wieder verbindest.", "Gerade wird ein Spielstand geschrieben!",
+        "melonDS pausiert, bis du wieder verbindest.", "Gerade wird ein Spielstand geschrieben!",
         "Beenden", "Spiel wird beendet...", "Ein anderes Spiel starten?",
         "Spielstand-Backups", "Hole die Liste vom PC...", "Keine Backups von diesem Spiel am PC.",
-        "A laden   B zurück", "Dieses Backup auf den 3DS laden?", "Der aktuelle Spielstand wird als Backup aufgehoben.",
+        "A laden   B zurück", "Dieses Backup auf den 3DS laden?", "Der jetzige Spielstand bleibt als Backup.",
         "Das Spiel in melonDS wird dafür beendet.", "Backup laden", "Backup wird geladen...",
         "L+R+A bestätigen   B zurück",
         "Screenshot", "beide Bildschirme", "oberen Bildschirm", "unteren Bildschirm", "beide, eigene Dateien",
@@ -312,13 +312,13 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Aktivitätslog: Prüfung fehlgeschlagen – aus",
         "Aktivitätslog: Eintrag geprüft",
         "Aktivitätslog: %d neue Einträge archiviert", "Aktivitätslog-Archiv: Schreiben fehlgeschlagen",
-        "Zeitsprung (für Spiele, zählt nicht in der Statistik)", "Uhr stellen (Korrektur)",
+        "Zeitsprung (für Spiele, nicht in der Statistik)", "Uhr stellen (Korrektur)",
         "Aktivitätslog wird archiviert...", "Aktivitätslog: Archiv aktuell",
         "Spielzeit", "Alle Daten auf meine PCs kopieren", "PCs:", "tauscht aus", "tauscht nichts aus",
         "Noch kein PC – gefragt wird beim Verbinden", "A ändern  X Spielzeit löschen  B zurück",
         "Neuer PC: %s", "Spielzeit mit diesem PC austauschen?", "Ja, mein PC (Spielzeit mitnehmen)",
         "Nein, fremder PC (nur spielen)", "Später fragen",
-        "Spielzeit dieses PCs löschen?", "%s: von der SD-Karte, danach tauscht er nichts aus",
+        "Spielzeit dieses PCs löschen?", "Von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
@@ -707,12 +707,13 @@ static bool sendAll(int fd, const void* buf, size_t len)
    other threads time (one shared session), so while nothing comes the pause grows 1, 2, 5,
    10 ms (back to 1 ms as soon as data comes); and after idleMs without a byte the PC counts
    as gone (*idle = true) - the emulators ask for events 4 times a second. In the middle of a
-   payload it stays 1 ms (uploads of saves). */
+   payload it stays 1 ms (uploads of saves); 30 s without a byte there end it too (the PC went
+   away in the middle - counted in looks, so a pause of the 3DS does not count). */
 static bool recvAll(int fd, void* buf, size_t len, u32 gen, u32 idleMs, bool* idle)
 {
     static const u32 pauseUs[4] = { 1000, 2000, 5000, 10000 };
     uint8_t* p = (uint8_t*)buf;
-    int step = 0;
+    int step = 0, looks = 0;
     u64 since = idleMs ? osGetTime() : 0;
     while (len > 0)
     {
@@ -724,7 +725,12 @@ static bool recvAll(int fd, void* buf, size_t len, u32 gen, u32 idleMs, bool* id
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                if (!idleMs || p != (uint8_t*)buf) { svcSleepThread(1000000); continue; }
+                if (!idleMs || p != (uint8_t*)buf)
+                {
+                    if (++looks > 30000) return false;
+                    svcSleepThread(1000000);
+                    continue;
+                }
                 if (osGetTime() - since >= idleMs)
                 {
                     if (idle) *idle = true;
@@ -739,7 +745,7 @@ static bool recvAll(int fd, void* buf, size_t len, u32 gen, u32 idleMs, bool* id
         if (n == 0) return false;
         p += n;
         len -= (size_t)n;
-        step = 0;
+        step = looks = 0;
     }
     return true;
 }
@@ -813,7 +819,8 @@ static char g_currentGame[128] = "";
 /* dialogs of the 3DS app itself (A / B), shown like the questions from melonDS */
 enum { LA_NONE, LA_RESUME, LA_SWITCH, LA_STOP, LA_QUIT, LA_RESTORE, LA_NEWPC, LA_PCDEL };
 static volatile int g_localAsk = LA_NONE;
-static int g_switchIdx = 0;                      /* LA_SWITCH: the game to start */
+static char g_switchKey[LINK_MAX_PATH] = "";     /* LA_SWITCH: the game to start (path in Azahar's list,
+                                                    else file name - the lists may change meanwhile) */
 static int g_switchTab = 0;                      /* ... in this tab */
 static volatile bool g_launchPending = false;    /* picked a game, melonDS has not answered yet */
 static volatile u64 g_launchAt = 0;              /* when (osGetTime) */
@@ -899,6 +906,7 @@ static void loadPcs(void)
 {
     g_pcCount = 0;
     FILE* f = fopen(PCS_FILE, "r");
+    if (!f) f = fopen(PCS_FILE ".tmp", "r");   /* (the app ended right before the swap) */
     if (!f) return;
     char line[128];
     while (fgets(line, sizeof(line), f) && g_pcCount < MAX_PCS)
@@ -1073,6 +1081,7 @@ static volatile bool g_tileBc1 = false;
 static bool g_topActive = false;
 static volatile bool g_topRefresh = false;   /* after HOME Menu / sleep: the top text anew (it stayed on "waiting" once) */           /* the top screen shows the game (not the text) */
 static volatile u16 g_h264Layout = 0;     /* LINK_FRAME_TOP / STEREO / NOBOTTOM of the frame */
+static bool g_rotH264[ROT_SLOTS];          /* the slot holds an H.264 picture (else tiles) */
 static volatile int g_rotIdx = 0;          /* the slot on the screen */
 static volatile u32 g_rotWritten = 0;      /* pictures decoded; picture n is in slot n % ROT_SLOTS */
 /* the number of the picture on the screen (main loop). The decoder never writes picture
@@ -1158,6 +1167,8 @@ static u8* g_mvdIn = NULL;                /* linear memory: one NAL unit */
 static u8* g_mvdOut = NULL;               /* linear memory: the decoded picture */
 static MVDSTD_Config g_mvdConfig;
 static volatile bool g_h264Reset = false;   /* server thread -> video thread */
+static volatile bool g_tpRestart = false;   /* server thread -> video thread: another stream of tiles */
+static volatile bool g_rxNewest = false;    /* server thread -> receiver: the same */
 static volatile bool g_rxReset = false;     /* server thread -> receiver: another stream (rxH264) */
 static volatile u32 g_vidOverruns = 0, g_vidRcvBuf = 0;
 /* freezes: from a lost frame until the next key frame was shown */
@@ -1166,9 +1177,12 @@ static u64 g_stallSince = 0;   /* picture packets dropped: decoder behind */
 static volatile u32 g_h264Shown = 0, g_h264Dropped = 0, g_h264Errors = 0, g_h264Repaired = 0;
 
 /* the hardware decoder (New 3DS only); set up once, when the PC asks */
+static bool g_mvdDown;
+static int g_mvdHeight;
 static bool mvdSetup(void)
 {
     if (g_mvdReady) return true;
+    if (g_mvdDown) return false;   /* (see mvdRestartOnSession: nothing more is sent to it) */
     bool isNew = false;
     APT_CheckNew3DS(&isNew);
     if (!isNew) return false;
@@ -1182,6 +1196,7 @@ static bool mvdSetup(void)
                                 LINK_H264_HEIGHT, NULL, (u32*)g_mvdOut, (u32*)g_mvdOut);
     /* the colour conversion stays libctru's default: BT.601 TV range, 1.164 (Y - 16) +
        1.596 (V - 128) ... - the PC encodes for exactly that (measured, see VIDEOPROBE) */
+    g_mvdHeight = LINK_H264_HEIGHT;
     g_mvdReady = true;
     return true;
 }
@@ -1356,7 +1371,7 @@ static void switchActive(u32 client)
     GUNLOCK();
     setVideoGeometry(client);
     g_h264Reset = true;
-    g_rxReset = true;
+    g_rxReset = g_tpRestart = g_rxNewest = true;
     g_lastVideoTime = 0;
     videoNewEpoch();
     g_clientChanged = true;
@@ -1884,6 +1899,14 @@ static void readInstalled(void)
         }
     }
     SVC_END();
+    if (!ok && g_instCount >= 0)
+    {
+        /* no answer now (the HOME Menu has the service): the list stays as it was */
+        free(ids);
+        free(med);
+        if (!g_svcClosing) g_instWanted = true;
+        return;
+    }
     /* the games among them, with names: known ones from before, new ones read (once each) */
     static InstGame games[MAX_INSTGAMES];   /* (only this function, under g_instLock) */
     LightLock_Lock(&g_instLock);
@@ -2084,6 +2107,21 @@ static void takeLibrary(char* text)
     }
     /* with the games installed here (known from the server thread, readInstalled) */
     markInstalled();
+}
+
+/* where the game of the question "start another game?" is in its list now (-1: gone) */
+static int switchIdx(void)
+{
+    if (g_switchTab == 1)
+    {
+        for (int i = 0; i < g_libCount; i++)
+            if (g_lib[i].path && strcmp(g_lib[i].path, g_switchKey) == 0) return i;
+        return -1;
+    }
+    const FileList* l = g_switchTab == 2 ? &g_gbaList : &g_dsList;
+    for (int i = 0; i < l->count; i++)
+        if (strcmp(l->games[i], g_switchKey) == 0) return i;
+    return -1;
 }
 
 /* the user picked a 3DS game: Azahar starts it (path from its own game list) */
@@ -2522,8 +2560,10 @@ static u64 g_romfsTid = 0;
 static int g_cmdSlot = 0;    /* the server slot whose command runs (under g_cmdLock) */
 static int g_arcUser = -1;   /* the slot that opened the save archive */
 
+static bool g_arcDirty = false;   /* written to since it was opened, not committed yet */
 static void closeLinkArchive(void)
 {
+    g_arcDirty = false;
     if (g_arcOpen) FSUSER_CloseArchive(g_arcHandle);
     g_arcOpen = false;
     if (g_romfsOpen) FSFILE_Close(g_romfsFile);
@@ -2552,6 +2592,18 @@ static bool openLinkArchive(const LinkArchiveReq* req, FS_Archive* arch)
     g_arcUser = g_cmdSlot;
     g_arcHandle = *arch;
     g_arcKey = *req;
+    return true;
+}
+
+/* the app ended (battery, crash) between the two steps of LINK_CMD_REPLACE: the file is only
+   there as "<name>.old" - back to its name. True: it is there again */
+static bool recoverOld(const char* path)
+{
+    char old[LINK_MAX_PATH + 16];
+    struct stat st;
+    snprintf(old, sizeof(old), "%s.old", path);
+    if (stat(old, &st) != 0 || S_ISDIR(st.st_mode) || rename(old, path) != 0) return false;
+    playCheckLog("save: %s was cut off while it was replaced - the old one is back\n", path);
     return true;
 }
 
@@ -2586,7 +2638,21 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             uint32_t client = (h->len >= 8) ? ((uint32_t*)payload)[1] : LINK_CLIENT_MELONDS;
             if (client != LINK_CLIENT_AZAHAR && client != LINK_CLIENT_MGBA) client = LINK_CLIENT_MELONDS;
             *ci = CI(client);
+            /* (with the slot, under the lock: the end of its old connection looks whether it is
+               here again) */
+            LightLock_Lock(&g_slotLock);
+            if (t_connSlot >= 0) g_slotCi[t_connSlot] = *ci;
             g_connected[*ci] = true;
+            LightLock_Unlock(&g_slotLock);
+            /* a game picked here that this emulator had fetched already: it knows nothing of it
+               any more (started anew) - no waiting for it. (If it still starts it, it says so) */
+            GLOCK();
+            if (!(g_haveEvent & (1u << *ci)))
+            {
+                if (client == g_client) g_launchPending = false;
+                else g_saved[*ci].pending = false;
+            }
+            GUNLOCK();
             if (g_wakeAt && !g_wakeGreetAt) g_wakeGreetCi = *ci;
             wakeStamp(&g_wakeGreetAt);   /* (before g_connectGen: the main loop reports on it) */
             g_connectGen++;
@@ -2604,7 +2670,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
                 if (client == g_client)
                 {
                     g_h264Reset = true;   /* a new emulator session: its frame numbers start anew */
-                    g_rxReset = true;
+                    g_rxReset = g_tpRestart = g_rxNewest = true;
                     setVideoGeometry(client);
                     g_lastVideoTime = 0;
                     videoNewEpoch();
@@ -2634,7 +2700,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!makeSdPath(path, sizeof(path), (const char*)payload, h->len))
             return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
         struct stat st;
-        if (stat(path, &st) != 0)   /* only "not there" counts as absent: an SD error must not look like "no save" */
+        if (stat(path, &st) != 0 &&
+            !((errno == ENOENT) && recoverOld(path) && stat(path, &st) == 0))   /* only "not there" counts as absent: an SD error must not look like "no save" */
             return sendResponse(fd, h, (errno == ENOENT || errno == ENOTDIR) ? LINK_ERR_NOTFOUND : LINK_ERR_IO, NULL, 0);
         LinkStatResp r;
         memset(&r, 0, sizeof(r));
@@ -2692,7 +2759,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
 
         u64 w0 = svcGetSystemTick();
         FILE* f = fopen(path, "r+b");
-        if (!f && (req.flags & LINK_WRITE_CREATE))
+        /* (only its first part makes a file: a later one alone would leave a hole before it) */
+        if (!f && (req.flags & LINK_WRITE_CREATE) && req.offset == 0)
         {
             mkdirParents(path);
             f = fopen(path, "w+b");
@@ -2704,7 +2772,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         bool ok = fseeko(f, (off_t)req.offset, SEEK_SET) == 0 &&
                   fwrite(data, 1, dataLen, f) == dataLen;
         ok = (fflush(f) == 0) && ok;
-        fclose(f);
+        ok = (fclose(f) == 0) && ok;
         g_upSdTicks += svcGetSystemTick() - w0;
         return sendResponse(fd, h, ok ? LINK_OK : LINK_ERR_IO, NULL, 0);
     }
@@ -3277,6 +3345,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
              written != req.archive.length))
             st = LINK_ERR_IO;
         FSFILE_Close(file);
+        g_arcDirty = true;
         return sendResponse(fd, h, st, st == LINK_OK ? NULL : &g_arcResult, st == LINK_OK ? 0 : sizeof(g_arcResult));
     }
 
@@ -3295,6 +3364,15 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!openLinkArchive(&req, &arch))
             return sendResponse(fd, h, LINK_ERR_DENIED, &g_arcResult, sizeof(g_arcResult));
         FS_Path fp = fsMakePath(PATH_UTF16, g_arcPath);
+        if (h->cmd != LINK_CMD_ARCCOMMIT) g_arcDirty = true;
+        else if (req.archive == LINK_ARCHIVE_USER_SAVEDATA && req.offset == 0 && !g_arcDirty)
+        {
+            /* the save was let go of in between (another archive, a new connection): what was
+               written is gone - said so, not "saved" */
+            closeLinkArchive();
+            g_arcResult = -1;
+            return sendResponse(fd, h, LINK_ERR_IO, &g_arcResult, sizeof(g_arcResult));
+        }
         if (h->cmd == LINK_CMD_ARCDELETE)
             g_arcResult = req.offset ? FSUSER_DeleteDirectoryRecursively(arch, fp) : FSUSER_DeleteFile(arch, fp);
         else if (h->cmd == LINK_CMD_ARCMKDIR)
@@ -3626,7 +3704,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         g_libPending = buf;
         GUNLOCK();
         bool ok = sendResponse(fd, h, LINK_OK, NULL, 0);
-        readInstalled();   /* here, not in the main loop; the list shows meanwhile */
+        g_instWanted = true;   /* by the state thread; the list shows meanwhile */
         return ok;
     }
 
@@ -3778,6 +3856,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (stat(from, &st) != 0) return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
         snprintf(bak, sizeof(bak), "%s.old", to);
         bool hadOld = stat(to, &st) == 0;
+        if (!hadOld && errno == ENOENT) hadOld = recoverOld(to);
         if (hadOld)
         {
             remove(bak);
@@ -4196,7 +4275,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     GUNLOCK();
     g_lastPeerIp = peer.sin_addr.s_addr;
     g_lastAcceptAt = (u32)osGetTime() | 1;   /* (never 0: 0 means none yet) */
-    int ci = -1;
+    int ci = -1, greeted = -1;
     g_netHeard++;
     wakeStamp(&g_wakeTcpAt);
     u64 connStart = osGetTime();
@@ -4233,9 +4312,9 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
             LightLock_Unlock(&g_cmdLock);
         }
         if (!ok) break;
-        if (h.cmd == LINK_CMD_HELLO && ci >= 0 && g_slotCi[slot] != ci)
+        if (h.cmd == LINK_CMD_HELLO && ci >= 0 && greeted != ci)
         {
-            g_slotCi[slot] = ci;
+            greeted = ci;   /* (g_slotCi: set with the HELLO) */
             playCheckLog("connection: slot %d greeted by %s\n", slot, clientName(ci));
             /* the same emulator on another connection: that one is dead (it reconnected) */
             if (connEnter(fd, "ending an old connection"))
@@ -4275,17 +4354,25 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
         if (!g_running) break;   /* (quitting: the main thread closes it before the service goes) */
         svcSleepThread(2000000);
     }
+    bool still = false;   /* (it reconnected on another slot already) */
+    LightLock_Lock(&g_slotLock);
     g_slotCi[slot] = -1;
     if (ci >= 0)
     {
-        bool still = false;   /* (it reconnected on another slot already) */
         for (int o = 0; o < SERVER_SLOTS; o++) still |= g_slotCi[o] == ci;
         if (!still)
         {
             g_connected[ci] = false;
-            if (ci == CI(g_client))
+            if (ci == CI(g_client)) g_tcpConnected = false;
+        }
+    }
+    LightLock_Unlock(&g_slotLock);
+    if (ci >= 0)
+    {
+        if (!still)
+        {
+            if (ci == CI(g_client) && !g_connected[ci])
             {
-                g_tcpConnected = false;
                 setStatusText("");
                 /* another one is there: it becomes the active one */
                 const int other = otherConnected(ci);
@@ -4687,6 +4774,7 @@ static void presentFrame(void)
     int slot = (int)(no % ROT_SLOTS);
     u64 now = osGetTime();
     memcpy(g_rotImage[slot], g_dsBack, sizeof(g_dsBack));
+    g_rotH264[slot] = false;
     g_rotBottomOf[slot] = (u8)slot;
     g_rotEpoch[slot] = g_vidEpoch;
     /* the top screen (tiles): already turned like its framebuffer */
@@ -4992,6 +5080,7 @@ static bool h264Decode(u32 size)
                             g_rotBottomOf[slot] = (u8)slot;
                         }
                         g_rotEpoch[slot] = epoch;
+                        g_rotH264[slot] = true;
                         if (g_h264Key) g_vidKeyEpoch = epoch;
                         g_topHas[slot] = top;
                         g_topStereo[slot] = stereo;
@@ -5436,6 +5525,7 @@ static void videoRecvThread(void* arg)
                        picture. Not confirmed, so the PC sends what is current there again. */
                     static u32 newest = 0;
                     static bool haveNewest = false;
+                    if (g_rxNewest) { g_rxNewest = false; haveNewest = false; }
                     if (haveNewest && (s32)(fp.frameId - newest) < 0 && (s32)(fp.frameId - newest) > -50)   /* (far back: Azahar started over) */
                     {
                         g_tileStale++;
@@ -5865,6 +5955,9 @@ static void videoThread(void* arg)
         /* no H.264 any more (tiles): whatever waited aside belongs to a picture gone by */
         if (g_stashN) stashClear();
         g_holdOn = false;
+        /* a new emulator session: its frame numbers start anew (else nothing would be repaired
+           until they pass the old ones) */
+        if (g_tpRestart) { g_tpRestart = false; tpReset(0); }
         if (fp.magic == LINK_TILEPAR_MAGIC)
         {
             /* parity for the tiles of frame fp.frameId */
@@ -6052,6 +6145,8 @@ static void inputThread(void* arg)
                 else if (!(held & bit)) repAt[b] = 0;
             }
         }
+        /* (in the HOME Menu the buttons are for it: a list open here must not follow them) */
+        if (g_suspended) down = 0;
         /* L + R + A: confirmation for things that cannot be undone */
         if ((down & KEY_A) && (held & KEY_L) && (held & KEY_R)) g_confirmPress = true;
 
@@ -6371,7 +6466,7 @@ static void drawBottom(bool haveVideo, bool zoom, bool sizeShow)
         /* 3DS bottom screen (Azahar): exactly the size of ours */
         if (!haveVideo)
             for (int i = 0; i < 320 * 240; i++) fb[i] = empty;
-        else if (g_rotMode)
+        else if (g_rotH264[g_rotIdx])
             memcpy(fb, ROT_BOTTOM(g_rotIdx), sizeof(g_rotImage[0]));   /* H.264: same layout */
         else
             for (int x = 0; x < 320; x++)
@@ -7049,7 +7144,10 @@ static bool clockAction(int item)
         archiveClockNote("unsure %s %+lld", item == CL_PC ? "set" : "jump", (long long)(jump / 60));
     g_ownJump = jump;
     g_penaltyStep = step;
-    saveConfig();
+    /* here, not in the background thread: the 3DS restarts right after this, and without the
+       jump in the settings the app would not know of it any more */
+    g_cfgDirty = false;
+    saveConfigNow();
     APT_HardwareResetAsync();   /* the system reads the RTC when it starts */
     return true;
 }
@@ -7204,10 +7302,15 @@ static void checkLogFlush(void)
 }
 
 /* one entry, read back: is the newest entry this one, at this minute? *landed: did the log grow */
+static volatile bool g_playQuit = false;
+static volatile u64 g_playEndAt = 0;   /* (osGetTime) set: the running game ended then, not now */
 static u64 g_noteAt = 0;   /* (osGetTime) set: the notes are for that moment, not for now */
 static bool playNote(u32 type, u64 tid, bool* landed)
 {
     u64 at = g_noteAt ? g_noteAt : osGetTime();
+    /* (in the HOME Menu or asleep the service is not ours: noted afterwards, with this time -
+       a refused note would switch the Activity Log off) */
+    while (g_suspended && g_running && !g_playQuit) svcSleepThread(50000000LL);
     u32 want = (u32)((at - 3155673600000ULL) / 60000);
     Result r = playNotify(type, tid, at - 3155673600000ULL);
     playCheckLog("note type %lu tid %016llX at minute %lu: result %08lX\n", (unsigned long)type,
@@ -7237,8 +7340,10 @@ static void playLogTick(bool on, u64 gameTid)
     bool ok = true;
     if (g_playLogOpen)
     {
+        g_noteAt = g_playEndAt;   /* (the connection went and did not come back: then) */
         ok = playNote(PLAY_EXIT, g_playLogOpen, NULL);
         if (self) playNote(PLAY_JUMP_TO, self, NULL);
+        g_noteAt = 0;
         g_playLogOpen = 0;
     }
     if (want && ok)
@@ -7269,7 +7374,6 @@ static void playLogTick(bool on, u64 gameTid)
 static Thread g_playThread;
 static LightEvent g_playEvent;
 static volatile u64 g_playWant = 0;
-static volatile bool g_playQuit = false;
 
 static void playLogThread(void* arg)
 {
@@ -7422,6 +7526,13 @@ static int archiveSync(void)
     if (!ring) { g_arcFail = "memory"; return -1; }
     s64 count = 0;
     FILE* f = fopen(ARC("playhistory.bin"), "r+b");
+    if (!f && errno != ENOENT)
+    {
+        /* there, but the SD card did not let us: never made anew (all of it would be gone) */
+        free(ring);
+        g_arcFail = "opening playhistory.bin";
+        return -1;
+    }
     if (f)
     {
         fseek(f, 0, SEEK_END);
@@ -7610,7 +7721,7 @@ static int archiveSysFile(const u32* saves, int nsaves, const char* file, const 
     snprintf(path, sizeof(path), "%s/%s-initial.dat", g_arcDir, base);
     FILE* f = fopen(path, "rb");
     if (f) fclose(f);
-    else writeIfChanged(path, data, size);
+    else if (errno == ENOENT) writeIfChanged(path, data, size);
     snprintf(path, sizeof(path), "%s/%s.dat", g_arcDir, base);
     bool changed = writeIfChanged(path, data, size);
     playCheckLog("%s (save %08lX): %lu bytes, %s\n", file, (unsigned long)saves[i - 1], (unsigned long)size,
@@ -8703,8 +8814,10 @@ int main(int argc, char** argv)
         /* H.264 sends nothing while the picture stands still: keep showing it - but only while
            a game runs: once it ended, the 3DS Link screen as after starting (the last picture
            stayed on the bottom screen) */
-        bool haveVideo = g_lastVideoTime != 0 && g_gameStarted &&
-                         (osGetTime() - g_lastVideoTime < 3000 || (g_rotMode && g_tcpConnected));
+        /* (read once, before the time: a packet in between would make it look like an age) */
+        const u64 lastVideo = g_lastVideoTime;
+        bool haveVideo = lastVideo != 0 && g_gameStarted &&
+                         ((s64)(osGetTime() - lastVideo) < 3000 || (g_rotMode && g_tcpConnected));
         bool zoom = g_zoom;
 
         /* H.264: the newest decoded picture that is due (a backlog is shown at once) */
@@ -8877,7 +8990,7 @@ int main(int argc, char** argv)
                 g_rotShownNo = pickNo;   /* (after g_rotIdx: the decoder may now fill the slot before) */
                 newPicture = true;
                 g_picValid = true;
-                if (!g_rotMode) memcpy(g_dsImage, g_rotImage[pick], sizeof(g_dsImage));   /* tiles */
+                if (!g_rotH264[pick]) memcpy(g_dsImage, g_rotImage[pick], sizeof(g_dsImage));   /* tiles */
                 else if (g_vidW != 320)
                 {
                     /* H.264 from melonDS: the DS picture sits in the middle of the coded
@@ -9028,10 +9141,10 @@ int main(int argc, char** argv)
                    part of what made the 3DS crash when the app ended. */
                 static u64 heldTid = 0, lostAt = 0, backAt = 0;
                 bool conn = g_connected[CI(g_client)];
-                if (tid) { heldTid = tid; lostAt = backAt = 0; }
+                if (tid) { heldTid = tid; lostAt = backAt = 0; g_playEndAt = 0; }
                 else if (heldTid && !conn && g_playLog)
                 {
-                    if (!lostAt) lostAt = tnow;
+                    if (!lostAt) lostAt = g_playEndAt = tnow;
                     backAt = 0;
                     if (tnow - lostAt < 300000) tid = heldTid;
                     else heldTid = 0;
@@ -9512,12 +9625,13 @@ int main(int argc, char** argv)
                     else g_menuOpen = true;
                     break;
                 case LA_SWITCH:
-                    if (yes && g_switchTab == 1) { requestLaunchLib(g_switchIdx); saveConfig(); }
+                    if (yes && switchIdx() < 0) break;   /* (gone from the list) */
+                    if (yes && g_switchTab == 1) { requestLaunchLib(switchIdx()); saveConfig(); }
                     else if (yes)
                     {
                         FileList* shown = g_fl;
                         g_fl = g_switchTab == 2 ? &g_gbaList : &g_dsList;   /* (the list it was asked in) */
-                        requestLaunch(g_switchIdx);
+                        requestLaunch(switchIdx());
                         g_fl = shown;
                         saveConfig();
                     }
@@ -9819,8 +9933,9 @@ int main(int argc, char** argv)
                 else if (g_gameStarted)
                 {
                     /* another game while one runs: unsaved progress would be lost */
-                    g_switchIdx = menuCursor;
                     g_switchTab = g_tab;
+                    snprintf(g_switchKey, sizeof(g_switchKey), "%s",
+                             g_tab == 1 ? g_lib[menuCursor].path : g_fl->games[menuCursor]);
                     g_localAsk = LA_SWITCH;
                 }
                 else if (g_tab == 1) { requestLaunchLib(menuCursor); saveConfig(); }
@@ -9947,11 +10062,10 @@ int main(int argc, char** argv)
                     break;
                 case LA_SWITCH:
                     if (g_switchTab == 1)
-                        utf8ToCp437(other, sizeof(other), g_switchIdx < g_libCount ? g_lib[g_switchIdx].name : "");
+                        utf8ToCp437(other, sizeof(other), switchIdx() >= 0 ? g_lib[switchIdx()].name : "");
                     else
                     {
-                        const FileList* sl = g_switchTab == 2 ? &g_gbaList : &g_dsList;
-                        utf8ToCp437(other, sizeof(other), g_switchIdx < sl->count ? sl->games[g_switchIdx] : "");
+                        utf8ToCp437(other, sizeof(other), g_switchKey);
                         if (strlen(other) > 4) other[strlen(other) - 4] = 0;
                     }
                     snprintf(lines[count++], 52, "%s", T(S_D_SWITCH_T));
@@ -9996,7 +10110,8 @@ int main(int argc, char** argv)
                     utf8ToCp437(nm, sizeof(nm), g_pcDelIdx >= 0 && g_pcDelIdx < g_pcCount ? g_pcs[g_pcDelIdx].name : "");
                     GUNLOCK();
                     snprintf(lines[count++], 52, "%s", T(S_D_PCDEL_T));
-                    snprintf(lines[count++], 52, T(S_D_PCDEL_1), nm);
+                    snprintf(lines[count++], 52, "%.49s", nm);
+                    snprintf(lines[count++], 52, "%.49s", T(S_D_PCDEL_1));
                     snprintf(a, sizeof(a), "%s", T(S_D_PCDEL_A));
                     snprintf(b, sizeof(b), "%s", T(S_D_BACK));
                     break;
@@ -10354,16 +10469,16 @@ int main(int argc, char** argv)
        behind a transfer stuck in the socket service would wait as long as it: bounded, like the
        server threads (not ended: what they use is left to the system below) */
     const s64 netJoinNs = bulkStuck ? 1000000000LL : 5000000000LL;
-    const bool inpEnded = R_SUCCEEDED(threadJoin(inp, netJoinNs));
+    const bool inpEnded = threadJoin(inp, netJoinNs) == 0;   /* (R_FAILED says no for "timed out") */
     threadJoin(vid, U64_MAX);
-    const bool vrxEnded = R_SUCCEEDED(threadJoin(vrx, netJoinNs));
+    const bool vrxEnded = threadJoin(vrx, netJoinNs) == 0;
     if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
     exitStep(inpEnded && vrxEnded ? "input and video threads ended" : "input or picture thread still in the socket service");
     /* the server threads end (they see g_running) before the socket service goes; each one
        closes its own connection (reset: SO_LINGER set when it was accepted) */
     bool srvEnded = true;
     for (int i = 0; i < SERVER_SLOTS; i++)
-        if (R_FAILED(threadJoin(srvs[i], bulkStuck ? 2000000000LL : 10000000000LL))) srvEnded = false;
+        if (threadJoin(srvs[i], bulkStuck ? 2000000000LL : 10000000000LL) != 0) srvEnded = false;
     exitStep(srvEnded ? "server threads ended" : "server threads: one still running after 10 s");
     threadFree(inp);
     threadFree(vid);
