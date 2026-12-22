@@ -866,10 +866,12 @@ static volatile bool g_videoOff = false;         /* bottom screen picture off (s
 static bool g_topVideo;
 static bool g_mvdReady;
 /* the PC sends a picture: for the bottom screen, or for the top one (bottom off) */
-/* a GBA game (mGBA) always shows on the top screen, the bottom one stays dark - the GBA has
-   one screen; the settings for the two screens are for DS and 3DS games */
+/* a GBA game (mGBA) shows on the top screen, the bottom one stays dark - the GBA has one
+   screen. The top picture has its own setting for GBA games: on (default), off, off (dark) */
 static bool gbaActive(void);
-static bool topVideoOn(void) { return g_topVideo || gbaActive(); }
+enum { GBATOP_ON, GBATOP_OFF, GBATOP_DARK, GBATOP_COUNT };
+static volatile int g_gbaTop = GBATOP_ON;
+static bool topVideoOn(void) { return gbaActive() ? g_gbaTop == GBATOP_ON : g_topVideo; }
 static bool bottomOff(void) { return g_videoOff || gbaActive(); }
 static bool videoWanted(void) { return !bottomOff() || topVideoOn(); }
 static volatile u8 g_haveStopEv = 0, g_haveResumeEv = 0, g_haveVideoEv = 0;
@@ -6980,6 +6982,7 @@ static void loadConfig(void)
         else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
         else if (sscanf(line, "topvideo=%d", &v) == 1) g_topVideo = v != 0;
         else if (sscanf(line, "topdark=%d", &v) == 1) g_topDark = v != 0;
+        else if (sscanf(line, "gbatop=%d", &v) == 1) g_gbaTop = v >= 0 && v < GBATOP_COUNT ? v : GBATOP_ON;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
         else if (sscanf(line, "client=%d", &v) == 1) g_client = v == (int)LINK_CLIENT_AZAHAR ? LINK_CLIENT_AZAHAR :
@@ -7065,6 +7068,7 @@ static void saveConfigLocked(void)
     fprintf(f, "copytopc=%d\n", g_copyToPc ? 1 : 0);
     fprintf(f, "topvideo=%d\n", g_topVideo ? 1 : 0);
     fprintf(f, "topdark=%d\n", g_topDark ? 1 : 0);
+    fprintf(f, "gbatop=%d\n", g_gbaTop);
     fprintf(f, "playlogopen=%llx\n", (unsigned long long)g_playLogOpen);
     fprintf(f, "lang=%d\n", g_lang);
     fprintf(f, "client=%d\n", (int)g_client);
@@ -9730,7 +9734,8 @@ int main(int argc, char** argv)
             if (!lidDark)
             {
                 if (shown || !g_gameStarted) setTopBacklight(true);
-                else if (g_topDark && !topVideoOn()) setTopBacklight(false);
+                else if (gbaActive() ? g_gbaTop == GBATOP_DARK : g_topDark && !g_topVideo) setTopBacklight(false);
+                else setTopBacklight(true);
             }
         }
         /* no picture (no game, or it ended): the bottom screen dark - except for a moment when
@@ -9779,12 +9784,8 @@ int main(int argc, char** argv)
         if (!gbaActive()) items[itemCount++] = MI_SHOTMODE;   /* (GBA: one screen only) */
         /* picture: both screens (3DS games from Azahar, DS games from melonDS); the DS sizes
            only where DS games are - melonDS runs one, or the DS list is open */
-        if (!gbaActive())
-        {
-            /* (a GBA game: always on the top screen) */
-            items[itemCount++] = MI_BOTTOM;
-            items[itemCount++] = MI_TOPVIDEO;
-        }
+        if (!gbaActive()) items[itemCount++] = MI_BOTTOM;   /* (a GBA game: only on the top screen) */
+        items[itemCount++] = MI_TOPVIDEO;
         bool dsHere = g_connected[0] && (g_gameStarted ? g_client == LINK_CLIENT_MELONDS : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
         if (dsHere || gbaActive()) items[itemCount++] = MI_TOPSIZE;
@@ -9936,7 +9937,8 @@ int main(int argc, char** argv)
                     break;
                 case MI_TOPVIDEO:
                     /* on -> off -> off (dark) -> on */
-                    if (g_topVideo) { g_topVideo = false; g_topDark = false; }
+                    if (gbaActive()) g_gbaTop = (g_gbaTop + 1) % GBATOP_COUNT;
+                    else if (g_topVideo) { g_topVideo = false; g_topDark = false; }
                     else if (!g_topDark) g_topDark = true;
                     else { g_topVideo = true; g_topDark = false; }
                     g_haveVideoEv |= (u8)((1u << NCLIENTS) - 1);   /* with the bottom off, the picture only goes for the top */
@@ -10395,7 +10397,9 @@ int main(int argc, char** argv)
                     break;
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF_TOUCH) : T(S_ON)); break;
-                case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO), g_topVideo ? T(S_ON) : g_topDark ? T(S_OFF_DARK) : T(S_OFF)); break;
+                case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO),
+                                           (gbaActive() ? g_gbaTop == GBATOP_ON : g_topVideo) ? T(S_ON) :
+                                           (gbaActive() ? g_gbaTop == GBATOP_DARK : g_topDark) ? T(S_OFF_DARK) : T(S_OFF)); break;
                 case MI_TOPSIZE:
                 {
                     const int z = gbaActive() ? g_gbaZoom : g_topZoom;
