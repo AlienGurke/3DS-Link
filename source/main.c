@@ -219,6 +219,7 @@ enum StrId
     S_ONLY_3DS,
     S_TAB_GBA, S_NEED_MGBA, S_NO_GBA,
     S_M_GBASIZE, S_HINT_CSTICK_GBA,
+    S_M_NAMES, S_NAMES_FULL, S_NAMES_SHORT,
     S_COUNT
 };
 
@@ -272,6 +273,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Only on this 3DS - not in Azahar's game list",
         "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
         "GBA size", "C-stick: down = games, up = GBA size",
+        "3DS game names", "full", "short",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -323,6 +325,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
         "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
         "GBA-Größe", "C-Stick: runter = Spiele, hoch = GBA-Größe",
+        "Namen der 3DS-Spiele", "voll", "kurz",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -1388,6 +1391,7 @@ typedef struct { const char* path; const char* name; u64 tid; bool on3ds; bool o
 typedef struct { u64 tid; u8 media; char name[96]; } InstGame;
 static InstGame g_instGames[MAX_INSTGAMES];   /* games installed here, with their names (g_lock) */
 static int g_instGameCount = 0;
+static volatile bool g_fullNames = true;   /* setting: "Pokemon Blaue Edition" instead of "Pokemon Blaue" */
 static volatile bool g_instWanted = true;
 static LightLock g_instLock;   /* one reading of the installed titles at a time (state and server threads) */   /* the state thread reads the installed titles (at the start, Y) */
 static LibGame g_libAz[MAX_LIB];   /* Azahar's list as it came (main thread) */
@@ -1764,7 +1768,7 @@ static bool readTitleName(u64 tid, FS_MediaType media, char* out, size_t size)
         {
             const u16* t = (const u16*)(buf + 8 + langs[l] * 0x200);
             int max = 0x40;
-            if (longTitleIsName(t, t + 0x40)) { t += 0x40; max = 0x80; }
+            if (g_fullNames && longTitleIsName(t, t + 0x40)) { t += 0x40; max = 0x80; }
             size_t o = 0;
             for (int i = 0; i < max && t[i] && o + 4 < size; i++)
             {
@@ -1783,7 +1787,6 @@ static bool readTitleName(u64 tid, FS_MediaType media, char* out, size_t size)
     return ok;
 }
 
-#define TITLES_HEAD "names 2"   /* titles.txt: first line */
 static void readInstalled(void)
 {
     /* its own buffer: two emulators' server threads can ask at the same time */
@@ -1815,6 +1818,13 @@ static void readInstalled(void)
        only new games are read (13.12.: ~150 games took a moment at every start) */
     static bool cacheRead = false;
     bool cacheNew = false;
+    /* how the names are made (full or short, the language): the first line of titles.txt. Names
+       made another way are read once more - after a change of the setting or the language, and
+       with a file from before the full names */
+    static char namesHow[32] = "";   /* of the names in g_instGames (under g_instLock) */
+    char how[32];
+    snprintf(how, sizeof(how), "names 2 %s %s", g_fullNames ? "full" : "short", g_lang == LANG_DE ? "de" : "en");
+    bool cut = false;                /* stopped in between (HOME Menu, sleep): again later */
     if (!cacheRead)
     {
         cacheRead = true;
@@ -1834,9 +1844,11 @@ static void readInstalled(void)
         if (text)
         {
             GLOCK();
-            /* (the first line says how the names were made: a file from before the full names
-               - "Pokemon Blaue" - is not used, the names are read once more) */
-            char* line = strncmp(text, TITLES_HEAD, strlen(TITLES_HEAD)) == 0 ? text : NULL;
+            char* line = text;
+            {
+                size_t l = strcspn(text, "\r\n");
+                if (l < sizeof(namesHow)) { memcpy(namesHow, text, l); namesHow[l] = 0; }
+            }
             while (line && *line && g_instGameCount < MAX_INSTGAMES)
             {
                 char* next = strchr(line, '\n');
@@ -1860,6 +1872,7 @@ static void readInstalled(void)
             free(text);
         }
     }
+    const bool anew = strcmp(namesHow, how) != 0;
     int ng = 0;
     for (int i = 0; i < n && ng < MAX_INSTGAMES; i++)
     {
@@ -1869,9 +1882,16 @@ static void readInstalled(void)
         for (int k = 0; k < g_instGameCount; k++)
             if (g_instGames[k].tid == ids[i]) { games[ng] = g_instGames[k]; known = true; break; }
         GUNLOCK();
-        if (!known)
+        if (!known || anew)
         {
-            if (g_svcClosing || g_suspended) continue;   /* (HOME Menu / sleep: next time) */
+            if (g_svcClosing || g_suspended)   /* (HOME Menu / sleep: next time) */
+            {
+                cut = true;
+                if (!known) continue;
+                games[ng].media = med[i];   /* (the name as it was, until then) */
+                ng++;
+                continue;
+            }
             games[ng].tid = ids[i];
             if (!readTitleName(ids[i], (FS_MediaType)med[i], games[ng].name, sizeof(games[ng].name)))
                 continue;   /* no icon data: not shown (no name to show) */
@@ -1897,14 +1917,16 @@ static void readInstalled(void)
     g_instGameCount = ng;
     g_instGen++;
     GUNLOCK();
-    if (cacheNew && ok)
+    if (ok && !cut) snprintf(namesHow, sizeof(namesHow), "%s", how);
+    if (cut && !g_svcClosing) g_instWanted = true;
+    if (cacheNew && ok && !(anew && cut))
     {
         /* (written as .new and swapped, like the settings) */
         mkdir("sdmc:/3ds/3DS-Link", 0777);
         FILE* f = fopen("sdmc:/3ds/3DS-Link/titles.txt.new", "w");
         if (f)
         {
-            fprintf(f, "%s\n", TITLES_HEAD);
+            fprintf(f, "%s\n", how);
             for (int k = 0; k < ng; k++)
                 if (games[k].media == MEDIATYPE_SD)
                     fprintf(f, "%016llX\t%s\n", (unsigned long long)games[k].tid, games[k].name);
@@ -6676,6 +6698,7 @@ static void loadConfig(void)
         if (sscanf(line, "ffsound=%d", &v) == 1) g_ffSound = v != 0;
         else if (sscanf(line, "menupause=%d", &v) == 1) g_menuPause = v != 0;
         if (sscanf(line, "topzoom=%d", &v) == 1) g_topZoom = v < 0 ? 0 : v > 2 ? 2 : v;
+        if (sscanf(line, "fullnames=%d", &v) == 1) g_fullNames = v != 0;
         if (sscanf(line, "gbazoom=%d", &v) == 1) g_gbaZoom = v < 0 ? 0 : v > 2 ? 2 : v;
         else if (sscanf(line, "videooff=%d", &v) == 1) g_videoOff = v != 0;
         else if (sscanf(line, "shotmode=%d", &v) == 1) g_shotMode = v >= 0 && v < LINK_SHOT_MODES ? v : 0;
@@ -6759,6 +6782,7 @@ static void saveConfigLocked(void)
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
     fprintf(f, "topzoom=%d\n", g_topZoom);
     fprintf(f, "gbazoom=%d\n", g_gbaZoom);
+    fprintf(f, "fullnames=%d\n", g_fullNames ? 1 : 0);
     fprintf(f, "ffsound=%d\n", g_ffSound ? 1 : 0);
     fprintf(f, "menupause=%d\n", g_menuPause ? 1 : 0);
     fprintf(f, "videooff=%d\n", g_videoOff ? 1 : 0);
@@ -9303,7 +9327,7 @@ int main(int argc, char** argv)
         }
 
         /* the menu: only what makes sense right now */
-        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_LANG, MI_STOP, MI_QUIT };
+        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_NAMES, MI_LANG, MI_STOP, MI_QUIT };
         int items[32], itemCount = 0;   /* (every MI_* at most once) */
         bool playing = g_gameStarted && !g_launchPending;
         /* game */
@@ -9359,6 +9383,7 @@ int main(int argc, char** argv)
         /* the rest */
         if (!g_gameStarted) items[itemCount++] = MI_CLOCK;   /* restarts the 3DS: not while playing */
         items[itemCount++] = MI_PLAYLOG;
+        if (!g_gameStarted) items[itemCount++] = MI_NAMES;   /* (for the list) */
         items[itemCount++] = MI_LANG;
         items[itemCount++] = MI_QUIT;
         if (linkCursor >= itemCount) linkCursor = itemCount - 1;
@@ -9514,9 +9539,15 @@ int main(int argc, char** argv)
                     GUNLOCK();
                     CLOSE_MENU();
                     break;
+                case MI_NAMES:
+                    g_fullNames = !g_fullNames;
+                    g_instWanted = true;
+                    saveConfig();
+                    break;
                 case MI_LANG:
                     g_lang = (g_lang + 1) % LANG_COUNT;
                     applyLanguage();
+                    g_instWanted = true;   /* (the names of the installed games in it) */
                     g_haveLangEvent |= (u8)((1u << NCLIENTS) - 1);
                     saveConfig();
                     break;
@@ -9961,6 +9992,7 @@ int main(int argc, char** argv)
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
                 case MI_GLITCH: snprintf(label, sizeof(label), "%s: %s", T(S_M_GLITCH), g_allowGlitch ? T(S_GLITCH_ALLOW) : T(S_GLITCH_NEVER)); break;
                 case MI_PACE: snprintf(label, sizeof(label), "%s: %s", T(S_M_PACE), g_smoothPic ? T(S_PACE_SMOOTH) : g_fastPic ? T(S_PACE_FAST) : T(S_PACE_EVEN)); break;
+                case MI_NAMES: snprintf(label, sizeof(label), "%s: %s", T(S_M_NAMES), g_fullNames ? T(S_NAMES_FULL) : T(S_NAMES_SHORT)); break;
                 case MI_LANG: snprintf(label, sizeof(label), "%s: %s", T(S_M_LANG), T(S_LANGNAME)); break;
                 case MI_STOP: snprintf(label, sizeof(label), "%s", T(S_M_STOP)); break;
                 case MI_CLOCK: snprintf(label, sizeof(label), "%s", T(S_M_CLOCK)); break;
