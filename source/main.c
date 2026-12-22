@@ -1298,9 +1298,9 @@ static bool mvdRestartOnSession(Result* why)
 static u64 g_mvdLastRestart = 0;
 #define MVD_RESTART_GAP_MS 200
 
-static bool mvdResize(int h)
+static bool mvdResize(int h, bool otherStream)
 {
-    if (!g_mvdReady || h == g_mvdHeight) return g_mvdReady;
+    if (!g_mvdReady || (h == g_mvdHeight && !otherStream)) return g_mvdReady;
     u64 since = osGetTime() - g_mvdLastRestart;
     if (g_mvdLastRestart && since < MVD_RESTART_GAP_MS)
     {
@@ -1313,7 +1313,8 @@ static bool mvdResize(int h)
     if (mvdRestartOnSession(&why))
     {
         g_mvdRestarts++;
-        playCheckLog("video: decoder restarted on its session for %d lines (%lu. time)\n", h, (unsigned long)g_mvdRestarts);
+        playCheckLog("video: decoder restarted on its session for %d lines%s (%lu. time)\n", h,
+                     h == g_mvdHeight ? " (another stream)" : "", (unsigned long)g_mvdRestarts);
     }
     else if (g_mvdDown)
     {
@@ -4999,6 +5000,29 @@ static u64 rotDue(u32 ts, u64 now, bool odd)
     return cur > rel ? now + (u64)(cur - rel) : now;
 }
 
+/* The stream's own parameters (SPS) the decoder works with. The emulators encode at other rates
+   and so with another level in it. Crash dump 7 of 22.12. (Azahar, then melonDS with the same
+   picture size in one run): given another SPS the decoder does not finish the first key frame
+   (it wants it once more), took the 17 bytes of the next SPS for the rest of it and read
+   3692 bytes less than none - up to the end of its memory. So with another SPS it is restarted,
+   as for another picture size. */
+static u8 g_mvdSps[64];
+static u32 g_mvdSpsLen = 0;
+/* the SPS of the frame in g_h264Buf (NULL: none) */
+static const u8* h264Sps(u32 size, u32* len)
+{
+    const u8* p = g_h264Buf;
+    for (u32 i = 0; i + 4 <= size && i < 64; i++)   /* (it is the first NAL unit) */
+    {
+        if (p[i] != 0 || p[i + 1] != 0 || p[i + 2] != 1) continue;
+        if ((p[i + 3] & 0x1F) != 7) return NULL;
+        u32 from = i + 3, to = from;
+        while (to < size && !(to + 3 <= size && p[to] == 0 && p[to + 1] == 0 && p[to + 2] <= 1)) to++;
+        *len = to - from;
+        return p + from;
+    }
+    return NULL;
+}
 static bool h264Decode(u32 size)
 {
     const u16 layout = g_h264Layout;
@@ -5006,10 +5030,20 @@ static bool h264Decode(u32 size)
     const bool stereo = top && (layout & LINK_FRAME_STEREO);
     const bool bottom = !top || !(layout & LINK_FRAME_NOBOTTOM);
     const int height = (top ? (stereo ? 800 : 400) : 0) + (bottom ? LINK_H264_HEIGHT : 0);
-    if (height != g_mvdHeight)
+    u32 spsLen = 0;
+    const u8* sps = g_h264Key ? h264Sps(size, &spsLen) : NULL;
+    if (sps && spsLen > sizeof(g_mvdSps)) spsLen = sizeof(g_mvdSps);
+    const bool otherStream = sps && g_mvdSpsLen != 0 &&
+                             (spsLen != g_mvdSpsLen || memcmp(sps, g_mvdSps, spsLen) != 0);
+    if (height != g_mvdHeight || otherStream)
     {
         /* another size: only from a key frame on (the PC starts with one) */
-        if (!g_h264Key || !mvdResize(height)) { g_h264Errors++; return false; }
+        if (!g_h264Key || !mvdResize(height, otherStream)) { g_h264Errors++; return false; }
+    }
+    if (sps)
+    {
+        memcpy(g_mvdSps, sps, spsLen);
+        g_mvdSpsLen = spsLen;
     }
     const u8* p = g_h264Buf;
     const u8* end = g_h264Buf + size;
@@ -5034,6 +5068,16 @@ static bool h264Decode(u32 size)
                     Result ret = mvdstdProcessVideoFrame(g_mvdIn, len, 0, &out);
                     g_mvdTicks += svcGetSystemTick() - t0;
                     if (!MVD_CHECKNALUPROC_SUCCESS(ret)) { g_h264Errors++; return false; }
+                    if (ret == MVD_STATUS_INCOMPLETEPROCESSING)
+                    {
+                        static u32 told = 0;   /* (seldom or never: worth knowing, see g_mvdSps) */
+                        if (told < 5)
+                        {
+                            told++;
+                            playCheckLog("video: NAL unit %u of %lu bytes not finished, %lu left\n", nal[0] & 0x1F,
+                                         (unsigned long)len, (unsigned long)out.remaining_size);
+                        }
+                    }
                     if (ret != MVD_STATUS_PARAMSET && ret != MVD_STATUS_INCOMPLETEPROCESSING)
                     {
                         g_mvdConfig.physaddr_outdata0 = osConvertVirtToPhys(g_mvdOut);
