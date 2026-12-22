@@ -220,6 +220,7 @@ enum StrId
     S_TAB_GBA, S_NEED_MGBA, S_NO_GBA,
     S_M_GBASIZE, S_HINT_CSTICK_GBA,
     S_M_NAMES, S_NAMES_FULL, S_NAMES_SHORT,
+    S_NET_STUCK,
     S_COUNT
 };
 
@@ -274,6 +275,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
         "GBA size", "C-stick: down = games, up = GBA size",
         "3DS game names", "full", "short",
+        "The 3DS's network hangs: restart the 3DS",
     },
     {   /* Deutsch */
         "3DS Link", "IP-Adresse:", "verbunden", "wartet...", "Steuerung:", "aktiv", "Bild:",
@@ -326,6 +328,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
         "GBA-Größe", "C-Stick: runter = Spiele, hoch = GBA-Größe",
         "Namen der 3DS-Spiele", "voll", "kurz",
+        "Netzwerk des 3DS hängt: 3DS neu starten",
     },
 };
 static char g_tr[S_COUNT][80];   /* current language, already in code page 437 */
@@ -578,7 +581,7 @@ static volatile int g_socIn = 0;
 static volatile bool g_wakeHold = false;
 /* Who holds a pass, since when and for what (the check log names it when a restart is put
    off): the three server threads, the input thread, the picture receiver */
-enum { SOCW_SERVER0, SOCW_SERVER1, SOCW_SERVER2, SOCW_INPUT, SOCW_VIDEO, SOCW_COUNT };
+enum { SOCW_SERVER0, SOCW_SERVER1, SOCW_SERVER2, SOCW_SERVER3, SOCW_INPUT, SOCW_VIDEO, SOCW_COUNT };
 static volatile int g_socDepth[SOCW_COUNT];
 static volatile u64 g_socSince[SOCW_COUNT];
 static const char* volatile g_socWhat[SOCW_COUNT];
@@ -605,7 +608,7 @@ static void socLeave(int who)
 /* (check log) the passes out now: "server 1 (receiving) 2300 ms, ..." */
 static void socHolders(char* out, size_t size)
 {
-    static const char* const names[SOCW_COUNT] = { "server 0", "server 1", "server 2", "input", "picture" };
+    static const char* const names[SOCW_COUNT] = { "server 0", "server 1", "server 2", "server 3", "input", "picture" };
     size_t len = 0;
     out[0] = 0;
     u64 now = osGetTime();
@@ -620,6 +623,27 @@ static void socHolders(char* out, size_t size)
         len += (size_t)n;
     }
     if (!out[0]) snprintf(out, size, "none known");
+}
+/* The socket service does not answer: a thread waits in one call into it for seconds, and with
+   it every other thread that needs the network (they share one session). 22.12., 22:01: after
+   35 minutes with all three emulators connected nothing went out for 6 s, then for good. The
+   buttons are read in a thread that sends them too, so the menus were dead as well, and quitting
+   waited for that service for ever. Now the main loop reads the buttons meanwhile, the check log
+   says who waits where, and quitting no longer asks the service anything. */
+#define NET_STUCK_MS 3000
+static volatile bool g_netStuck = false;     /* now */
+static volatile bool g_netHeal = false;      /* it answers again after that: sockets made anew */
+static u32 socLongestPass(void)
+{
+    u32 longest = 0;
+    const u64 now = osGetTime();
+    for (int i = 0; i < SOCW_COUNT; i++)
+    {
+        const u64 since = g_socSince[i];
+        const s64 d = since ? (s64)(now - since) : 0;
+        if (d > (s64)longest) longest = d > 0x7FFFFFFF ? 0x7FFFFFFF : (u32)d;
+    }
+    return longest;
 }
 /* (main thread) every pass back within `ms`? g_netPause must be set already */
 static bool socDrain(u32 ms)
@@ -6155,7 +6179,7 @@ static void inputThread(void* arg)
         u32 held = hidKeysHeld();
         {
             u64 beat = g_mainBeat;
-            if (beat && !g_stallStage && osGetTime() - beat > 500) { g_stallFrom = beat; g_stallStage = g_mainStage; }
+            if (beat && !g_stallStage && (s64)(osGetTime() - beat) > 500) { g_stallFrom = beat; g_stallStage = g_mainStage; }
         }
 
         /* the 3DS Link menu opens with HOME (main loop): no button of the game is needed */
@@ -8510,11 +8534,33 @@ static void stateThread(void* arg)
         if (bat) lastBattery = now;
         {
             u64 beat = g_inputBeat;
-            if (beat && !g_inStallStage && osGetTime() - beat > 300) { g_inStallFrom = beat; g_inStallStage = g_inputStage; }
+            if (beat && !g_inStallStage && (s64)(osGetTime() - beat) > 300) { g_inStallFrom = beat; g_inStallStage = g_inputStage; }
         }
+        {
+            /* (a big transfer may wait inside the service for the PC to take more) */
+            static u64 stuckFrom = 0;
+            const u32 waits = socLongestPass();
+            if (waits >= (g_bulkActive ? 30000u : (u32)NET_STUCK_MS))
+            {
+                if (!g_netStuck)
+                {
+                    char who[200];
+                    socHolders(who, sizeof(who));
+                    stuckFrom = now - waits;
+                    playCheckLog("network: the socket service does not answer - waiting in it: %s (WiFi %d)\n", who, (int)g_wifi);
+                }
+                g_netStuck = true;
+            }
+            else if (g_netStuck)
+            {
+                playCheckLog("network: the socket service answers again after %lu ms\n", (unsigned long)(now - stuckFrom));
+                g_netStuck = false;
+                g_netHeal = true;
+            }
+        }
+        checkLogFlush();   /* (before the services below: they may hang as well) */
         readConsoleState(bat);
         if (g_keepAwake) g_lidClosed = readLidClosed();   /* else the sleep hooks tell */
-        checkLogFlush();
         for (int i = 0; i < 5 && g_running; i++) svcSleepThread(100000000LL);
     }
 }
@@ -8524,8 +8570,15 @@ static void stateThread(void* arg)
 static char g_exitBuf[1024];
 static size_t g_exitLen = 0;
 static bool g_exitUnclean = false;
+static bool g_exitStuck = false;   /* the socket service does not answer: each step written at once */
 static void exitStep(const char* what)
 {
+    if (g_exitStuck)
+    {
+        FILE* f = fopen("sdmc:/3ds/3DS-Link/activity-check.txt", "a");
+        if (f) { fprintf(f, "quit: %s\n", what); fclose(f); }
+        return;
+    }
     /* Collected, and written to the check log only if quitting did not go cleanly (a thread
        still inside a service, the sockets or services left to the system): a clean quit
        writes nothing - while quitting the system writes its Activity Log and a file access
@@ -8744,6 +8797,38 @@ int main(int argc, char** argv)
                              (unsigned long)(svcGetSystemTick() / SYSCLOCK_ARM11 / 60), o);
                 handlesSurvey("at the start");
                 kobjLine("at the start");
+            }
+        }
+        if ((s64)(osGetTime() - g_inputBeat) > 500 && g_inputBeat)
+        {
+            /* the input thread waits in the socket service (see g_netStuck): the buttons for the
+               menus are read here */
+            static u32 was = 0;
+            hidScanInput();
+            const u32 held = hidKeysHeld();
+            const u32 down = held & ~was;
+            was = held;
+            if ((down & KEY_A) && (held & KEY_L) && (held & KEY_R)) g_confirmPress = true;
+            GLOCK();
+            g_menuKeys |= down;
+            g_input.keys = held;
+            hidTouchRead(&g_input.touch);
+            GUNLOCK();
+        }
+        if (g_netHeal)
+        {
+            /* as after waking up: all sockets anew, unless an emulator is back already */
+            g_netHeal = false;
+            if (!g_wokeUp && !anyConnected())
+            {
+                playCheckLog("network: nothing connected any more - sockets made anew\n");
+                g_wakeConnectGen = g_connectGen;
+                g_wakeListenAt = g_wakeUdpAt = g_wakeTcpAt = g_wakeGreetAt = 0;
+                g_wakeGreetCi = -1;
+                g_wakeAt = osGetTime();
+                g_wakeHold = true;
+                g_wakeCount++;
+                g_wokeUp = true;
             }
         }
         InputState in;
@@ -10425,7 +10510,8 @@ int main(int argc, char** argv)
 
         setLine(28, "\x1b[90m%s", T(S_HINT_MENU));
         setLine(29, "\x1b[90m%s", isNew3DS && !native ? T(gbaActive() ? S_HINT_CSTICK_GBA : S_HINT_CSTICK) : "");
-        setLine(30, "\x1b[90m%s", anyConnected() ? "" : T(S_HINT_CONNECT));
+        if (g_netStuck) setLine(30, "\x1b[31m%.49s", T(S_NET_STUCK));
+        else setLine(30, "\x1b[90m%s", anyConnected() ? "" : T(S_HINT_CONNECT));
 
         /* HOME: in the 3DS Link menu (its pages, a question) the system's own way to the HOME
            Menu, elsewhere the app's menu (refused by the system, seen with
@@ -10474,7 +10560,14 @@ int main(int argc, char** argv)
         }
     }
 
+    g_exitStuck = g_netStuck || socLongestPass() >= 1500;
     exitStep("quit: main loop left");
+    if (g_exitStuck)
+    {
+        char who[200];
+        socHolders(who, sizeof(who));
+        exitStep(who);
+    }
     {
         char o[200];
         objectsLine(o, sizeof(o));
@@ -10518,18 +10611,44 @@ int main(int argc, char** argv)
     /* the input thread and the picture receiver only make quick socket calls - but one queued
        behind a transfer stuck in the socket service would wait as long as it: bounded, like the
        server threads (not ended: what they use is left to the system below) */
-    const s64 netJoinNs = bulkStuck ? 1000000000LL : 5000000000LL;
+    const s64 netJoinNs = bulkStuck || g_exitStuck ? 1000000000LL : 5000000000LL;
     const bool inpEnded = threadJoin(inp, netJoinNs) == 0;   /* (R_FAILED says no for "timed out") */
-    threadJoin(vid, U64_MAX);
+    const bool vidEnded = threadJoin(vid, 10000000000LL) == 0;
     const bool vrxEnded = threadJoin(vrx, netJoinNs) == 0;
-    if (stateThr) { threadJoin(stateThr, U64_MAX); threadFree(stateThr); }
+    bool stateEnded = true;
+    if (stateThr)
+    {
+        /* (it asks the WiFi service: that one may hang with the socket service) */
+        stateEnded = threadJoin(stateThr, g_exitStuck ? 2000000000LL : 20000000000LL) == 0;
+        if (stateEnded) threadFree(stateThr);
+    }
     exitStep(inpEnded && vrxEnded ? "input and video threads ended" : "input or picture thread still in the socket service");
     /* the server threads end (they see g_running) before the socket service goes; each one
        closes its own connection (reset: SO_LINGER set when it was accepted) */
     bool srvEnded = true;
     for (int i = 0; i < SERVER_SLOTS; i++)
-        if (threadJoin(srvs[i], bulkStuck ? 2000000000LL : 10000000000LL) != 0) srvEnded = false;
+        if (threadJoin(srvs[i], g_exitStuck ? 300000000LL : bulkStuck ? 2000000000LL : 10000000000LL) != 0) srvEnded = false;
     exitStep(srvEnded ? "server threads ended" : "server threads: one still running after 10 s");
+    if (!vidEnded || !stateEnded || (g_exitStuck && !(srvEnded && inpEnded && vrxEnded)))
+    {
+        /* A thread waits in a service that does not answer. Any further question to it - closing
+           its sockets too - would wait as well, for ever (22.12.: the 3DS stood still in the HOME
+           Menu for 5 minutes). So nothing is asked any more: the lights on, the system told that
+           the app ends, and the process ends with all its threads - the system closes the rest. */
+        exitStep("a thread still waits in a service - ending without it");
+        if (!g_exitStuck)
+        {
+            g_exitStuck = true;
+            exitStep(vidEnded ? "state thread" : "picture decoder");
+        }
+        setTopBacklight(true);
+        setBottomBacklight(true);
+        aptUnhook(&hookCookie);
+        gfxExit();
+        extern void __appExit(void);
+        __appExit();
+        svcExitProcess();
+    }
     threadFree(inp);
     threadFree(vid);
     threadFree(vrx);
