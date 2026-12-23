@@ -4039,7 +4039,7 @@ static void primePeer(void)
     if (!ipn) return;
     int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (s < 0) return;
-    if (fcntl(s, F_SETFL, O_NONBLOCK) == -1) { close(s); return; }
+    if (fcntl(s, F_SETFL, O_NONBLOCK) < 0) { close(s); return; }
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -4125,7 +4125,7 @@ static int openUdpSocket(u16 port, int rcvbuf)
     }
     /* (the only flag there is, so set as it is: asking for the old ones first, a failed answer
        made the setting fail too, and the socket would block the service for all threads) */
-    if (fcntl(fd, F_SETFL, O_NONBLOCK) == -1) { close(fd); return -1; }
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) { close(fd); return -1; }
     if (rcvbuf)
     {
         /* The logs said "socket buffer 4 KB" although 128 KB were asked for: the socket
@@ -4219,7 +4219,11 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     /* (the accept lock first, then the pass: a thread waiting for the lock holds no pass) */
     /* (never waiting for the lock: the one that holds it may be stuck in the service, and the
        others must still end when the app does) */
-    if (LightLock_TryLock(&g_acceptLock) != 0) return false;
+    for (int i = 0; LightLock_TryLock(&g_acceptLock) != 0; i++)
+    {
+        if (slot != 0 || i >= 5) return false;
+        svcSleepThread(2000000);   /* (slot 0 makes the listening socket: again at once) */
+    }
     if (!socEnter(who, "accept"))
     {
         LightLock_Unlock(&g_acceptLock);
@@ -4309,7 +4313,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     if (fd >= 0)
     {
         /* non-blocking: never block inside the shared socket service (see sendAll) */
-        if (fcntl(fd, F_SETFL, O_NONBLOCK) == -1)
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
         {
             playCheckLog("connection: the socket would block (error %d) - closed\n", errno);
             close(fd);
@@ -8963,13 +8967,14 @@ int main(int argc, char** argv)
             hidTouchRead(&g_input.touch);
             GUNLOCK();
         }
-        if (g_netHeal && !g_netStuck)
+        static u64 healSince = 0;
+        if (g_netStuck) healSince = 0;   /* (hangs again: the 30 s below start anew) */
+        else if (g_netHeal)
         {
             /* All sockets anew, unless an emulator is back already. Each thread makes its own,
                under a pass - nothing here asks the socket service: it answered again just now,
                and may stop again (this loop would then hang, and with it the HOME button) */
             static u32 healGen = 0;
-            static u64 healSince = 0;
             if (!healSince) { healSince = osGetTime(); healGen = g_connectGen; }
             /* (a dead connection may count as there for a while: at most 30 s) */
             const bool back = g_connectGen != healGen || osGetTime() - healSince > 30000;
@@ -10814,9 +10819,14 @@ int main(int argc, char** argv)
         else threadFree(down);
         exitStep("sockets closed");
     }
-    /* (still asking: left to the system) */
-    if (ndmThr && threadJoin(ndmThr, 2000000000LL) == 0)
+    if (ndmThr)
     {
+        if (threadJoin(ndmThr, 5000000000LL) != 0)
+        {
+            /* (never past a thread that still runs: its stack goes with the heap) */
+            exitStep("ndm still busy - ending without it");
+            endHard(&hookCookie, true);
+        }
         threadFree(ndmThr);
         if (g_ndmHeld) { NDMU_LeaveExclusiveState(); ndmuExit(); }
         exitStep("ndm let go");
