@@ -9637,6 +9637,16 @@ int main(int argc, char** argv)
             g_sessionSame = false;
             if (!g_menuOpen && !g_linkMenuOpen && g_localAsk == LA_NONE) g_haveResumeEv |= ACTIVE_BIT;
         }
+        {
+            /* out of the menus and back in the game, whichever way (B, HOME, C-stick): the PC may
+               continue. It paused while the 3DS was closed with the menu open, and stayed so when
+               the menu was closed after waking ("connected", but the game stood still: 24.12.) */
+            static bool wasInMenu = false;
+            const bool inMenu = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen ||
+                                g_askActive || g_localAsk != LA_NONE;
+            if (wasInMenu && !inMenu && g_gameStarted) g_haveResumeEv |= ACTIVE_BIT;
+            wasInMenu = inMenu;
+        }
         if (g_sessionEnded)
         {
             g_sessionEnded = false;
