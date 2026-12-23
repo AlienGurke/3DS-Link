@@ -549,8 +549,7 @@ static void connLeave(int fd);
 static void setBlocking(int fd, bool on)
 {
     if (!connEnter(fd, "blocking mode")) return;   /* (gone: nothing to set) */
-    int fl = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, on ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK));
+    fcntl(fd, F_SETFL, on ? 0 : O_NONBLOCK);
     connLeave(fd);
 }
 /* (server threads) an option of the connection, with a pass */
@@ -883,6 +882,9 @@ static volatile int g_gbaTop = GBATOP_ON;
 static bool topVideoOn(void) { return gbaActive() ? g_gbaTop == GBATOP_ON : g_topVideo; }
 static bool bottomOff(void) { return g_videoOff || gbaActive(); }
 static bool videoWanted(void) { return !bottomOff() || topVideoOn(); }
+/* ... for one emulator (0 melonDS, 1 Azahar, 2 mGBA), active or not: told to each by its own
+   settings (told by the active one's, "off" for GBA games would switch off the others too) */
+static bool videoWantedBy(int ci) { return ci == 2 ? g_gbaTop == GBATOP_ON : !g_videoOff || g_topVideo; }
 static volatile u8 g_haveStopEv = 0, g_haveResumeEv = 0, g_haveVideoEv = 0;
 static volatile bool g_saveWriting = false;      /* a save is between WRITE and REPLACE */
 static volatile u64 g_saveWriteTime = 0;
@@ -1052,6 +1054,7 @@ static void removeParts(const char* path, int depth)
     closedir(d);
 }
 static u64 g_playLogOpen = 0;             /* the game noted as started, not yet as ended */   /* the clock screen (link menu > Clock) */
+static volatile bool g_ndmWant = true;           /* config: the network for this app alone (ndmThread) */
 static volatile u32 g_sockGen = 0;               /* bumped after waking up: sockets are made anew */
 static volatile bool g_netPause = false;
 static volatile bool g_socUp = false;   /* the socket service is started (set by the main thread only) */         /* the socket service is being restarted: hands off */
@@ -2670,7 +2673,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         r.isNew3DS = isNew ? 1 : 0;
         snprintf(r.name, sizeof(r.name), "%s", isNew ? "New 3DS" : "3DS");
         snprintf(r.lang, sizeof(r.lang), "%s", g_langCodes[g_lang]);
-        r.flags = (videoWanted() ? 0 : LINK_HELLO_VIDEO_OFF) | LINK_HELLO_MGBA | LINK_HELLO_GBATIME;
+        r.flags = LINK_HELLO_MGBA | LINK_HELLO_GBATIME;   /* (the picture: below, once it is known who asks) */
         uint32_t ver = (h->len >= 4) ? *(uint32_t*)payload : 0;
         if (ver == LINK_VERSION && g_ownJump != 0)
         {
@@ -2683,6 +2686,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             uint32_t client = (h->len >= 8) ? ((uint32_t*)payload)[1] : LINK_CLIENT_MELONDS;
             if (client != LINK_CLIENT_AZAHAR && client != LINK_CLIENT_MGBA) client = LINK_CLIENT_MELONDS;
             *ci = CI(client);
+            if (!videoWantedBy(*ci)) r.flags |= LINK_HELLO_VIDEO_OFF;
             /* (with the slot, under the lock: the end of its old connection looks whether it is
                here again) */
             LightLock_Lock(&g_slotLock);
@@ -2907,7 +2911,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             else if (g_haveVideoEv & me)
             {
                 ev.type = LINK_EVENT_VIDEO;
-                ev.reserved = videoWanted() ? 1 : 0;
+                ev.reserved = videoWantedBy(*ci) ? 1 : 0;
                 g_haveVideoEv &= ~me;
             }
             else if (g_haveResumeEv & me) { ev.type = LINK_EVENT_RESUME; g_haveResumeEv &= ~me; }
@@ -4035,6 +4039,7 @@ static void primePeer(void)
     if (!ipn) return;
     int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (s < 0) return;
+    if (fcntl(s, F_SETFL, O_NONBLOCK) == -1) { close(s); return; }
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -4118,7 +4123,9 @@ static int openUdpSocket(u16 port, int rcvbuf)
         close(fd);
         return -1;
     }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    /* (the only flag there is, so set as it is: asking for the old ones first, a failed answer
+       made the setting fail too, and the socket would block the service for all threads) */
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) == -1) { close(fd); return -1; }
     if (rcvbuf)
     {
         /* The logs said "socket buffer 4 KB" although 128 KB were asked for: the socket
@@ -4210,7 +4217,9 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     socklen_t plen = sizeof(peer);
     int fd = -1;
     /* (the accept lock first, then the pass: a thread waiting for the lock holds no pass) */
-    LightLock_Lock(&g_acceptLock);
+    /* (never waiting for the lock: the one that holds it may be stuck in the service, and the
+       others must still end when the app does) */
+    if (LightLock_TryLock(&g_acceptLock) != 0) return false;
     if (!socEnter(who, "accept"))
     {
         LightLock_Unlock(&g_acceptLock);
@@ -4300,12 +4309,24 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     if (fd >= 0)
     {
         /* non-blocking: never block inside the shared socket service (see sendAll) */
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) == -1)
+        {
+            playCheckLog("connection: the socket would block (error %d) - closed\n", errno);
+            close(fd);
+            fd = -1;
+        }
+    }
+    if (fd >= 0)
+    {
         int buf = (int)g_sendBuf;   /* 32 KB like ftpd unless melonDS tuned it */
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+        const int sbErr = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) == 0 ? 0 : errno;
         int rbuf = 128 * 1024;   /* saves arrive in 256 KB pieces */
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
+        const int rbErr = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf)) == 0 ? 0 : errno;
+        if (sbErr || rbErr)
+        {
+            static u32 told = 0;
+            if (told++ < 8) playCheckLog("connection: slot %d buffer sizes refused (send %d, receive %d)\n", slot, sbErr, rbErr);
+        }
         /* closing ends the connection with a reset at once: the usual goodbye kept the port
            taken for about a minute after the app ended (an app started again could not be
            reached). Set here, so it holds however the connection ends. */
@@ -6995,6 +7016,7 @@ static void loadConfig(void)
         else if (sscanf(line, "copytopc=%d", &v) == 1) g_copyToPc = v != 0;
         else if (sscanf(line, "topvideo=%d", &v) == 1) g_topVideo = v != 0;
         else if (sscanf(line, "topdark=%d", &v) == 1) g_topDark = v != 0;
+        else if (sscanf(line, "ndm=%d", &v) == 1) g_ndmWant = v != 0;
         else if (sscanf(line, "gbatop=%d", &v) == 1) g_gbaTop = v >= 0 && v < GBATOP_COUNT ? v : GBATOP_ON;
         else if (sscanf(line, "playlogopen=%llx", &ll) == 1) g_playLogOpen = (u64)ll;
         else if (sscanf(line, "lang=%d", &v) == 1) g_lang = v;
@@ -7059,6 +7081,8 @@ static void saveConfigLocked(void)
     memcpy(lastGba, g_gbaList.last, sizeof(lastGba));
     memcpy(lastLib, g_lastLib, sizeof(lastLib));
     GUNLOCK();
+    /* (stopped between the two steps below last time: the .new is the only copy - kept) */
+    if (access(CONFIG_PATH, F_OK) != 0 && access(CONFIG_PATH ".new", F_OK) == 0) rename(CONFIG_PATH ".new", CONFIG_PATH);
     FILE* f = fopen(CONFIG_PATH ".new", "w");
     if (!f) return;
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
@@ -7082,6 +7106,7 @@ static void saveConfigLocked(void)
     fprintf(f, "topvideo=%d\n", g_topVideo ? 1 : 0);
     fprintf(f, "topdark=%d\n", g_topDark ? 1 : 0);
     fprintf(f, "gbatop=%d\n", g_gbaTop);
+    fprintf(f, "ndm=%d\n", g_ndmWant ? 1 : 0);
     fprintf(f, "playlogopen=%llx\n", (unsigned long long)g_playLogOpen);
     fprintf(f, "lang=%d\n", g_lang);
     fprintf(f, "client=%d\n", (int)g_client);
@@ -8565,6 +8590,25 @@ static void __attribute__((unused)) kmemSnapshot(void)
                  (unsigned long)r, (unsigned long)readPages, (unsigned long)(osGetTime() - t0));
 }
 
+/* The 3DS's network daemon (ndm) runs StreetPass, SpotPass and friends on the same WiFi in the
+   background. An app that needs the network for itself says so, as online games do; the daemons
+   then leave the radio alone. In a thread of its own: ndm may first finish what runs. Config
+   "ndm=0" leaves it as it was (to compare). */
+static volatile bool g_ndmHeld = false;
+static void ndmThread(void* arg)
+{
+    (void)arg;
+    const u64 t0 = osGetTime();
+    Result r = ndmuInit();
+    if (R_SUCCEEDED(r))
+    {
+        r = NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE);
+        if (R_SUCCEEDED(r)) g_ndmHeld = true;
+        else ndmuExit();
+    }
+    playCheckLog("network: for this app alone (ndm): result %08lX after %lu ms\n", (unsigned long)r, (unsigned long)(osGetTime() - t0));
+}
+
 static void stateThread(void* arg)
 {
     (void)arg;
@@ -8800,6 +8844,7 @@ int main(int argc, char** argv)
     for (int i = 0; i < SERVER_SLOTS; i++)
         srvs[i] = threadCreate(serverThread, (void*)(intptr_t)i, 0x4000, prio + 1, -2, false);
     Thread stateThr = threadCreate(stateThread, NULL, 0x2000, prio + 2, -2, false);
+    Thread ndmThr = g_ndmWant ? threadCreate(ndmThread, NULL, 0x2000, prio + 2, -2, false) : NULL;
     /* the archive once the app listens: the SD card free for the game list until then */
     archiveStart(false);
 
@@ -8918,26 +8963,24 @@ int main(int argc, char** argv)
             hidTouchRead(&g_input.touch);
             GUNLOCK();
         }
-        if (g_netHeal)
+        if (g_netHeal && !g_netStuck)
         {
-            /* as after waking up: all sockets anew, unless an emulator is back already */
+            /* All sockets anew, unless an emulator is back already. Each thread makes its own,
+               under a pass - nothing here asks the socket service: it answered again just now,
+               and may stop again (this loop would then hang, and with it the HOME button) */
             static u32 healGen = 0;
             static u64 healSince = 0;
             if (!healSince) { healSince = osGetTime(); healGen = g_connectGen; }
             /* (a dead connection may count as there for a while: at most 30 s) */
             const bool back = g_connectGen != healGen || osGetTime() - healSince > 30000;
-            const bool now0 = !g_wokeUp && !anyConnected();
-            if (back || now0 || g_wokeUp) { g_netHeal = false; healSince = 0; }
-            if (!back && now0)
+            const bool none = !anyConnected();
+            if (back || none) { g_netHeal = false; healSince = 0; }
+            if (!back && none)
             {
                 playCheckLog("network: nothing connected any more - sockets made anew\n");
-                g_wakeConnectGen = g_connectGen;
-                g_wakeListenAt = g_wakeUdpAt = g_wakeTcpAt = g_wakeGreetAt = 0;
-                g_wakeGreetCi = -1;
-                g_wakeAt = osGetTime();
-                g_wakeHold = true;
-                g_wakeCount++;
-                g_wokeUp = true;
+                g_hostIp = 0;
+                g_hostIpUntil = osGetTime() + 60000;
+                g_sockGen++;
             }
         }
         InputState in;
@@ -9742,12 +9785,12 @@ int main(int argc, char** argv)
         wasLidDark = lidDark;
         {
             /* "Top screen picture: off (dark)": dark while the game runs, lit for any menu,
-               list or question and when no game runs */
+               list or question and when no game runs, starts, or its emulator is gone */
             bool shown = g_menuOpen || g_linkMenuOpen || g_bakOpen || g_clockOpen || g_timeOpen ||
                          askActive || localAsk != LA_NONE || g_pcAskPending;
             if (!lidDark)
             {
-                if (shown || !g_gameStarted) setTopBacklight(true);
+                if (shown || !g_gameStarted || g_launchPending || !g_tcpConnected || g_netStuck) setTopBacklight(true);
                 else if (gbaActive() ? g_gbaTop == GBATOP_DARK : g_topDark && !g_topVideo) setTopBacklight(false);
                 else setTopBacklight(true);
             }
@@ -10770,6 +10813,13 @@ int main(int argc, char** argv)
         }
         else threadFree(down);
         exitStep("sockets closed");
+    }
+    /* (still asking: left to the system) */
+    if (ndmThr && threadJoin(ndmThr, 2000000000LL) == 0)
+    {
+        threadFree(ndmThr);
+        if (g_ndmHeld) { NDMU_LeaveExclusiveState(); ndmuExit(); }
+        exitStep("ndm let go");
     }
     if (g_mvdReady) mvdstdExit();   /* (the video thread has ended) */
     if (g_mvdWork) { linearFree(g_mvdWork); g_mvdWork = NULL; }   /* (after Shutdown) */
