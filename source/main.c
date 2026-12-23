@@ -8938,6 +8938,7 @@ int main(int argc, char** argv)
             if (firstRound)
             {
                 firstRound = false;
+                playCheckLog("start: app built " __DATE__ " " __TIME__ " (UTC)\n");
                 playCheckLog("start: main loop %lu ms after the app started\n", (unsigned long)(osGetTime() - g_appStart));
                 /* (the system's leaks add up until the 3DS is switched off: how long it runs) */
                 char o[200];
