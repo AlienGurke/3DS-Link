@@ -209,7 +209,7 @@ enum StrId
     S_M_PACE, S_PACE_EVEN, S_PACE_FAST,
     S_M_CLOCK, S_C_NONE, S_C_INFO, S_C_DAY, S_C_DAYS, S_C_FWD, S_C_BACK, S_C_REAL, S_C_PEN1,
     S_C_PEN2, S_C_PENHINT, S_C_PC, S_C_SHIFT, S_C_HINT, S_C_SHIFTHINT, S_C_JUMPLINE, S_C_BLOCK,
-    S_C_NOCHANGE,
+    S_C_NOCHANGE, S_C_FAIL,
     S_PL_FAIL, S_PL_OK,
     S_ARC_OK, S_ARC_FAIL, S_C_HJUMP, S_C_HSET, S_ARC_BUSY, S_ARC_SAME,
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
@@ -234,7 +234,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Take screenshot (saved on the PC)", "Language", "Back to the game", "Quit the app",
         "A select   B close   HOME: HOME Menu", "Starting game - waiting for melonDS...", "Screenshot requested",
         "melonDS is not connected", "WiFi could not be started.", "Is WiFi on? START to quit.",
-        "A / B to choose", "PC = copied to the PC", "WiFi", "data", "Waiting:", "English",
+        "A / B to choose", "PC = already on the PC", "WiFi", "data", "Waiting:", "English",
         "Bottom screen picture", "on", "off", "End the game on the PC",
         "Still running in melonDS:", "Continue playing", "Game list",
         "Progress since the last save will be lost.", "Start", "Back",
@@ -254,10 +254,10 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Picture timing", "even (default)", "fast",
         "Clock", "Time jump: none (real time)", "Time jump: %s", "%+d day", "%+d days",
         "1 day forward", "1 day back", "Back to the real time", "Remove the lock - step 1: %d days back",
-        "Remove the lock - step 2: real time", "Then start the game once, then step 2",
+        "Remove the lock - step 2: real time", "Now start the game until it shows the lock",
         "Clock from the PC", "Own shift: %+d h", "L+R+A: do it (the 3DS restarts)  B back",
         "A +1 h   Y -1 h   B back", "Time jump %s", "Time jump on: the PC cannot connect",
-        "The clock is already right",
+        "The clock is already right", "The clock could not be set",
         "Activity Log: check failed - switched off",
         "Activity Log: entry checked",
         "Activity Log: %d new entries archived", "Activity Log archive: could not be written",
@@ -272,7 +272,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding", "Fast forward by double tap",
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
         "Only on this 3DS - not in Azahar's game list",
-        "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
+        "GBA - mGBA", "To start a GBA game: connect mGBA", "No .gba files found (/roms/gba).",
         "GBA size", "C-stick: down = games, up = GBA size",
         "3DS game names", "full", "short",
         "Network hangs: wait, else restart the 3DS",
@@ -298,7 +298,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "A laden   B zurück", "Dieses Backup auf den 3DS laden?", "Der jetzige Spielstand bleibt als Backup.",
         "Das Spiel in melonDS wird dafür beendet.", "Backup laden", "Backup wird geladen...",
         "L+R+A bestätigen   B zurück",
-        "Screenshot", "beide Bildschirme", "oberen Bildschirm", "unteren Bildschirm", "beide, eigene Dateien",
+        "Screenshot", "beide Bildschirme", "oberer Bildschirm", "unterer Bildschirm", "beide, eigene Dateien",
         "Akku/WLAN oben anzeigen", "Akku", "WLAN",
         "DS - melonDS", "3DS - Azahar", "Keine Spiele in Azahars Spieleliste.",
         "Für DS-Spiele: melonDS verbinden", "Für 3DS-Spiele: Azahar verbinden",
@@ -307,10 +307,10 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Bild-Takt", "gleichmäßig (Standard)", "schnell",
         "Uhrzeit", "Zeitsprung: keiner (echte Zeit)", "Zeitsprung: %s", "%+d Tag", "%+d Tage",
         "1 Tag vor", "1 Tag zurück", "Zurück auf echte Zeit", "Sperre entfernen – Schritt 1: %d Tage zurück",
-        "Sperre entfernen – Schritt 2: echte Zeit", "Dann Spiel einmal starten, dann Schritt 2",
+        "Sperre entfernen – Schritt 2: echte Zeit", "Jetzt das Spiel starten, bis die Sperre erscheint",
         "Uhr vom PC übernehmen", "Eigene Verschiebung: %+d h", "L+R+A: ausführen (3DS startet neu)  B zurück",
         "A +1 h   Y -1 h   B zurück", "Zeitsprung %s", "Zeitsprung aktiv: PC kann nicht verbinden",
-        "Die Uhr stimmt schon",
+        "Die Uhr stimmt schon", "Uhr konnte nicht gestellt werden",
         "Aktivitätslog: Prüfung fehlgeschlagen – aus",
         "Aktivitätslog: Eintrag geprüft",
         "Aktivitätslog: %d neue Einträge archiviert", "Aktivitätslog-Archiv: Schreiben fehlgeschlagen",
@@ -325,9 +325,9 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen", "Vorspulen mit Doppeltipp",
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
         "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
-        "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
+        "GBA - mGBA", "Für GBA-Spiele: mGBA verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
         "GBA-Größe", "C-Stick: runter = Spiele, hoch = GBA-Größe",
-        "Namen der 3DS-Spiele", "voll", "kurz",
+        "Namen der 3DS-Spiele", "vollständig", "kurz",
         "Netzwerk hängt: warten, sonst 3DS neu starten",
     },
 };
@@ -354,7 +354,7 @@ static const char* const g_strKeys[] = {
     "menu_pace", "pace_even", "pace_fast",
     "menu_clock", "clock_none", "clock_info", "clock_day", "clock_days", "clock_fwd", "clock_back",
     "clock_real", "clock_penalty1", "clock_penalty2", "clock_penalty_hint", "clock_pc", "clock_shift",
-    "clock_hint", "clock_shift_hint", "clock_jump_line", "clock_block", "clock_nochange",
+    "clock_hint", "clock_shift_hint", "clock_jump_line", "clock_block", "clock_nochange", "clock_fail",
     "playlog_fail", "playlog_ok",
     "archive_ok", "archive_fail", "clock_head_jump", "clock_head_set", "archive_busy", "archive_same",
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
@@ -382,6 +382,22 @@ static u32 langFileVersion(void)
 static char g_custom[LANG_COUNT][S_COUNT][80];   /* from the files ("" = built-in) */
 #define LANG_DIR "sdmc:/3ds/3DS-Link/Language"
 
+/* a changed text is only taken with the same %d, %s ... as the built-in one: some are used as a
+   format, and one that does not fit would crash the app */
+static bool sameFormat(const char* a, const char* b)
+{
+    for (;;)
+    {
+        a = strchr(a, '%');
+        b = strchr(b, '%');
+        if (!a || !b) return a == b;
+        const size_t n = strspn(b + 1, "+-.0123456789") + 2;
+        if (strncmp(a, b, n) != 0) return false;
+        a += n;
+        b += n;
+    }
+}
+
 static void loadLanguageFiles(void)
 {
     mkdir("sdmc:/3ds", 0777);
@@ -407,6 +423,7 @@ static void loadLanguageFiles(void)
                 for (int i = 0; i < S_COUNT; i++)
                     if (g_strKeys[i] && strcmp(line, g_strKeys[i]) == 0)
                     {
+                        if (!sameFormat(eq + 1, g_strs[l][i])) break;   /* (written anew below) */
                         snprintf(g_custom[l][i], sizeof(g_custom[l][i]), "%s", eq + 1);
                         found++;
                         break;
@@ -461,7 +478,7 @@ static void applyLanguage(void)
         utf8ToCp437(g_tr[i], sizeof(g_tr[i]), g_custom[g_lang][i][0] ? g_custom[g_lang][i] : g_strs[g_lang][i]);
         /* texts that name a particular emulator keep their name */
         if (i != S_TAB_DS && i != S_TAB_3DS && i != S_TAB_GBA && i != S_NEED_MELONDS && i != S_NEED_AZAHAR &&
-            i != S_NEED_MGBA && i != S_STARTING)
+            i != S_NEED_MGBA && i != S_STARTING && i != S_D_RESTORE_2)
             putEmulatorName(g_tr[i], sizeof(g_tr[i]));
     }
 }
@@ -814,9 +831,25 @@ static bool makeSdPath(char* out, size_t outSize, const char* in, size_t inLen)
     tmp[inLen] = '\0';
     if (strlen(tmp) != inLen) return false;       /* embedded NUL */
     if (tmp[0] != '/') return false;
-    if (strstr(tmp, "..")) return false;
+    /* no way up - but names like "New Super Mario Bros..nds" are fine */
+    for (const char* p = tmp; (p = strstr(p, "/..")) != NULL; p += 3)
+        if (p[3] == 0 || p[3] == '/') return false;
     int n = snprintf(out, outSize, "sdmc:%s", tmp);
     return n > 0 && (size_t)n < outSize;
+}
+
+/* never written to from the PC: what starts the 3DS, Luma, GodMode9 and the encrypted folder of
+   the installed titles (none of the emulators does) */
+static bool recoverOld(const char* path);
+static bool sdWriteProtected(const char* full)
+{
+    const char* p = strchr(full, '/');
+    if (!p) return true;
+    while (p[0] == '/' || (p[0] == '.' && p[1] == '/')) p++;
+    static const char* const no[] = { "boot", "luma/", "gm9/", "Nintendo 3DS/", "Nintendo DSiWare/" };
+    for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++)
+        if (strncasecmp(p, no[i], strlen(no[i])) == 0) return true;
+    return false;
 }
 
 static void mkdirParents(const char* path)
@@ -1674,6 +1707,13 @@ static void requestLaunch(int idx)
            or right next to the ROM */
         snprintf(save, sizeof(save), "%.100s/saves/%.140s.sav", g_romDir, base);
         snprintf(alt, sizeof(alt), "%.100s/%.140s.sav", g_romDir, base);
+        if (!sdExists(save))
+        {
+            /* (power gone while a new save was swapped in: the old one waits as .old) */
+            char fs[LINK_MAX_PATH + 8];
+            snprintf(fs, sizeof(fs), "sdmc:%s", save);
+            recoverOld(fs);
+        }
         if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
     }
 
@@ -2476,7 +2516,7 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
             const bool de = g_lang == LANG_DE;
             snprintf(g_xferInfo, sizeof(g_xferInfo), "%s %lu KB/s, %s %lu KB/s, LZ4 %s", T(S_XFER_WIFI),
                      (unsigned long)(wire / secs1000), T(S_XFER_DATA), (unsigned long)(sent / secs1000),
-                     !compress ? "-" : g_streamCompress ? (de ? "an" : "on") : (de ? "aus (CPU zu langsam)" : "off (CPU too slow)"));
+                     !compress ? "-" : g_streamCompress ? (de ? "an" : "on") : (de ? "aus" : "off"));
             /* where the time goes: waiting for the reader / for the WiFi buffer,
                and how fast the SD card and LZ4 are on their own (MB/s) */
             u64 el = svcGetSystemTick() - tick0;
@@ -2495,6 +2535,9 @@ static bool streamFile(int fd, const LinkHeader* h, const char* path, u64 offset
     threadJoin(rd, U64_MAX);
     threadFree(rd);
     fclose(f);
+    GLOCK();
+    g_xferInfo[0] = g_xferInfo2[0] = 0;   /* (its figures are of no use any more) */
+    GUNLOCK();
     /* on an error mid-stream the framing is broken: closing the connection
        (returning false) makes the PC retry from where it got to */
     return ok && sent == length;
@@ -2611,6 +2654,7 @@ static int g_arcUser = -1;   /* the slot that opened the save archive */
 static bool g_arcDirty = false;   /* written to since it was opened, not committed yet */
 static void closeLinkArchive(void)
 {
+    if (g_arcDirty) g_saveWriting = false;
     g_arcDirty = false;
     if (g_arcOpen) FSUSER_CloseArchive(g_arcHandle);
     g_arcOpen = false;
@@ -2789,6 +2833,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
         if (!makeSdPath(path, sizeof(path), (const char*)payload + sizeof(req), req.pathLen))
             return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
+        if (sdWriteProtected(path)) return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
         const uint8_t* data = payload + sizeof(req) + req.pathLen;
         size_t dataLen = h->len - sizeof(req) - req.pathLen;
         {
@@ -2833,7 +2878,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
         LinkSetSizeReq req;
         memcpy(&req, payload, sizeof(req));
-        if (!makeSdPath(path, sizeof(path), (const char*)payload + sizeof(req), h->len - sizeof(req)))
+        if (!makeSdPath(path, sizeof(path), (const char*)payload + sizeof(req), h->len - sizeof(req)) ||
+            sdWriteProtected(path))
             return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
         bool ok = truncate(path, (off_t)req.size) == 0;
         return sendResponse(fd, h, ok ? LINK_OK : LINK_ERR_IO, NULL, 0);
@@ -3177,8 +3223,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         GLOCK();
         snprintf(g_xferInfo, sizeof(g_xferInfo), "Speedtest: %lu KB/s (%luK/%luK%s)",
                  ms ? (unsigned long)(total / ms) : 0, (unsigned long)((t.sndbuf ? t.sndbuf : oldBuf) / 1024),
-                 (unsigned long)((t.piece ? t.piece : oldPiece) / 1024), blocking ? ", blockierend" : "");
-        snprintf(g_xferInfo2, sizeof(g_xferInfo2), "Wartet: WLAN-Puffer voll %lu%%",
+                 (unsigned long)((t.piece ? t.piece : oldPiece) / 1024), blocking ? g_lang == LANG_DE ? ", blockierend" : ", blocking" : "");
+        snprintf(g_xferInfo2, sizeof(g_xferInfo2), g_lang == LANG_DE ? "Wartet: WLAN-Puffer voll %lu%%" : "Waiting: WiFi buffer full %lu%%",
                  ms ? (unsigned long)(g_statSendSleeps * g_sendSleepUs / 10 / ms) : 0);
         GUNLOCK();
         return true;
@@ -3376,6 +3422,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             return sendResponse(fd, h, LINK_ERR_BADARGS, NULL, 0);
         if (!openLinkArchive(&req.archive, &arch))
             return sendResponse(fd, h, LINK_ERR_DENIED, &g_arcResult, sizeof(g_arcResult));
+        g_saveWriting = true;   /* (quitting and moving the clock wait for the commit) */
+        g_saveWriteTime = osGetTime();
         FS_Path fp = fsMakePath(PATH_UTF16, g_arcPath);
         if (req.flags & LINK_AW_CREATE)
         {
@@ -3414,7 +3462,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!openLinkArchive(&req, &arch))
             return sendResponse(fd, h, LINK_ERR_DENIED, &g_arcResult, sizeof(g_arcResult));
         FS_Path fp = fsMakePath(PATH_UTF16, g_arcPath);
-        if (h->cmd != LINK_CMD_ARCCOMMIT) g_arcDirty = true;
+        if (h->cmd != LINK_CMD_ARCCOMMIT) { g_arcDirty = true; g_saveWriting = true; g_saveWriteTime = osGetTime(); }
         else if (req.archive == LINK_ARCHIVE_USER_SAVEDATA && req.offset == 0 && !g_arcDirty)
         {
             /* the save was let go of in between (another archive, a new connection): what was
@@ -3902,6 +3950,7 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         if (!makeSdPath(from, sizeof(from), (const char*)payload + 2, fromLen) ||
             !makeSdPath(to, sizeof(to), (const char*)payload + 2 + fromLen, h->len - 2 - fromLen))
             return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
+        if (sdWriteProtected(from) || sdWriteProtected(to)) return sendResponse(fd, h, LINK_ERR_DENIED, NULL, 0);
         struct stat st;
         if (stat(from, &st) != 0) return sendResponse(fd, h, LINK_ERR_NOTFOUND, NULL, 0);
         snprintf(bak, sizeof(bak), "%s.old", to);
@@ -3913,7 +3962,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
             if (rename(to, bak) != 0) return sendResponse(fd, h, LINK_ERR_IO, NULL, 0);
         }
         else mkdirParents(to);
-        g_saveWriting = false;
+        /* (only a save: the play time files come the same way, from another emulator perhaps) */
+        if (fromLen > 4 && strcmp(from + strlen(from) - 4, ".tmp") == 0) g_saveWriting = false;
         if (rename(from, to) != 0)
         {
             if (hadOld) rename(bak, to);   /* put the old one back */
@@ -3934,7 +3984,8 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         u64 tid;
         memcpy(&tid, payload, 8);
         g_playingTid[*ci] = tid;
-        u32 logs = playLogged(tid) ? 1 : 0;   /* GBA: 0, the PC records it */
+        /* GBA: 0, the PC records it; so does the PC of an emulator that is not the active one here */
+        u32 logs = playLogged(tid) && *ci == CI(g_client) ? 1 : 0;
         return sendResponse(fd, h, LINK_OK, &logs, 4);
     }
 
@@ -4453,6 +4504,11 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     {
         if (!still)
         {
+            g_playingTid[ci] = 0;   /* (else a crashed one would hold up the play time exchange) */
+            /* its question: nobody is there for the answer (it asks again when it is back) */
+            GLOCK();
+            if (g_askActive && g_askClient == ci) g_askActive = false;
+            GUNLOCK();
             if (ci == CI(g_client) && !g_connected[ci])
             {
                 setStatusText("");
@@ -5170,7 +5226,13 @@ static bool h264Decode(u32 size)
                     {
                         g_mvdConfig.physaddr_outdata0 = osConvertVirtToPhys(g_mvdOut);
                         t0 = svcGetSystemTick();
-                        Result rr = mvdstdRenderVideoFrame(&g_mvdConfig, true);
+                        /* (libctru's own waiting asks without a pause and without an end) */
+                        Result rr = mvdstdRenderVideoFrame(&g_mvdConfig, false);
+                        for (int i = 0; rr == MVD_STATUS_BUSY && i < 5000; i++)
+                        {
+                            svcSleepThread(50000);
+                            rr = mvdFrameRendering(0);
+                        }
                         g_mvdTicks += svcGetSystemTick() - t0;
                         if (rr != MVD_STATUS_OK) { g_h264Errors++; return false; }
                         GSPGPU_InvalidateDataCache(g_mvdOut, LINK_H264_WIDTH * height * 2);
@@ -5687,7 +5749,9 @@ static void videoRecvThread(void* arg)
         if (got == 0)
         {
             u64 lv = g_lastVideoTime;
-            svcSleepThread(lv && osGetTime() - lv < 1000 ? 500000 : 5000000);
+            /* (0.5 ms only within a picture; between two of them 1 ms) */
+            const u64 age = lv ? osGetTime() - lv : 1000000;
+            svcSleepThread(age < 4 ? 500000 : age < 1000 ? 1000000 : 5000000);
         }
     }
 }
@@ -6356,7 +6420,7 @@ static void inputThread(void* arg)
             GUNLOCK();
         }
         /* while a list, the menu or a question is shown, the game gets no input */
-        u32 gameKeys = capture ? 0 : held;
+        u32 gameKeys = capture || g_suspended ? 0 : held;   /* (the HOME Menu's buttons are not the game's) */
         /* a button still held from the menu (A on "Take screenshot", B to close) does not go to
            the game - only once it is let go and pressed anew (it opened the manual in Rumble
            World, where Azahar then hung) */
@@ -6436,10 +6500,13 @@ static void inputThread(void* arg)
         havePeer = havePeers[act];
         g_activeUdpPort = havePeer ? peer.sin_port : 0;
         /* the other emulators: only the state of the console, every 50 ms, no buttons */
+        /* (they only carry battery, WiFi and lid; every 50 ms was up to half of all packets) */
+        static bool idleLid = false;
         bool idlePeer = false;
         for (int c = 0; c < NCLIENTS; c++) idlePeer |= c != act && havePeers[c];
-        if (pass && idlePeer && !g_bulkActive && osGetTime() - lastIdleSend >= 50)
+        if (pass && idlePeer && !g_bulkActive && (osGetTime() - lastIdleSend >= 200 || idleLid != g_lidClosed))
         {
+            idleLid = g_lidClosed;   /* (closing goes out at once: 60 ms are left for it) */
             LinkInputPacket ip;
             memset(&ip, 0, sizeof(ip));
             ip.magic = LINK_MAGIC;
@@ -6462,7 +6529,7 @@ static void inputThread(void* arg)
         hidCircleRead(&cpad);
         g_inputStage = "C-stick";
         irrstCstickRead(&cstick);
-        if (capture)
+        if (capture || g_suspended)
         {
             /* the sticks do not move anything in the game either (Circle Pad: the lists) */
             cpad.dx = cpad.dy = 0;
@@ -7097,8 +7164,8 @@ static void loadConfig(void)
     fclose(f);
 }
 
-static void saveConfigLocked(void);
-static void saveConfigNow(void);
+static bool saveConfigLocked(void);
+static bool saveConfigNow(void);   /* false: not written (card full) */
 /* the settings file is written by a background thread (see playLogThread): writing it in the
    main loop made every switch in the menu wait for the SD card */
 static volatile bool g_cfgDirty = false;
@@ -7110,19 +7177,20 @@ static void saveConfig(void)
 }
 
 /* (from the main loop or the background thread: one at a time) */
-static void saveConfigNow(void)
+static bool saveConfigNow(void)
 {
     static LightLock lock;
     static bool init = false;
     if (!init) { LightLock_Init(&lock); init = true; }   /* (first called from the main thread) */
     LightLock_Lock(&lock);
-    saveConfigLocked();
+    const bool ok = saveConfigLocked();
     LightLock_Unlock(&lock);
+    return ok;
 }
 
 /* written as a new file first: if the app stops while writing, the old settings (and the
    time jump in them) are still there */
-static void saveConfigLocked(void)
+static bool saveConfigLocked(void)
 {
     /* (the last games: copied under the lock - the main thread sets them) */
     static char lastGame[sizeof(g_dsList.last)], lastGba[sizeof(g_gbaList.last)], lastLib[sizeof(g_lastLib)];
@@ -7134,7 +7202,7 @@ static void saveConfigLocked(void)
     /* (stopped between the two steps below last time: the .new is the only copy - kept) */
     if (access(CONFIG_PATH, F_OK) != 0 && access(CONFIG_PATH ".new", F_OK) == 0) rename(CONFIG_PATH ".new", CONFIG_PATH);
     FILE* f = fopen(CONFIG_PATH ".new", "w");
-    if (!f) return;
+    if (!f) return false;
     fprintf(f, "zoom=%d\n", g_zoom ? 1 : 0);
     fprintf(f, "topzoom=%d\n", g_topZoom);
     fprintf(f, "gbazoom=%d\n", g_gbaZoom);
@@ -7167,9 +7235,10 @@ static void saveConfigLocked(void)
     if (lastLib[0]) fprintf(f, "last3ds=%s\n", lastLib);
     bool ok = fflush(f) == 0 && !ferror(f);
     ok = fclose(f) == 0 && ok;
-    if (!ok) { remove(CONFIG_PATH ".new"); return; }
+    if (!ok) { remove(CONFIG_PATH ".new"); return false; }
     remove(CONFIG_PATH);   /* (rename does not replace a file on the SD card) */
     rename(CONFIG_PATH ".new", CONFIG_PATH);
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -7288,8 +7357,10 @@ static int clockItems(int* items)
 }
 
 /* does it (L + R + A): moves the RTC and restarts the 3DS. false: nothing to do / failed */
+static bool g_clockFailed = false;   /* clockAction: false because it did not work */
 static bool clockAction(int item)
 {
+    g_clockFailed = false;
     s64 move = 0, jump = g_ownJump;
     int step = g_penaltyStep;
     switch (item)
@@ -7320,7 +7391,21 @@ static bool clockAction(int item)
     archiveWait();
     bool anchored = archiveSync() >= 0;
     u64 before = osGetTime();
-    if (!shiftRawRtc(move)) return false;
+    /* the settings before the clock: with the clock moved and the jump not in them (card full),
+       the app would let the PCs save on the wrong day and offer no way back */
+    const s64 oldJump = g_ownJump;
+    const int oldStep = g_penaltyStep;
+    g_ownJump = jump;
+    g_penaltyStep = step;
+    g_cfgDirty = false;
+    if (!saveConfigNow() || !shiftRawRtc(move))
+    {
+        g_ownJump = oldJump;
+        g_penaltyStep = oldStep;
+        saveConfigNow();
+        g_clockFailed = true;
+        return false;
+    }
     if (anchored)
     {
         if (item == CL_PC)
@@ -7329,18 +7414,12 @@ static bool clockAction(int item)
                              (unsigned long)((before + move * 1000 - 3155673600000ULL) / 60000));
         else
         {
-            if (g_ownJump != 0) archiveClockNote("end %lld", (long long)g_arcCount);
+            if (oldJump != 0) archiveClockNote("end %lld", (long long)g_arcCount);
             if (jump != 0) archiveClockNote("jump %lld %+lld", (long long)g_arcCount, (long long)(jump / 60));
         }
     }
     else
         archiveClockNote("unsure %s %+lld", item == CL_PC ? "set" : "jump", (long long)(jump / 60));
-    g_ownJump = jump;
-    g_penaltyStep = step;
-    /* here, not in the background thread: the 3DS restarts right after this, and without the
-       jump in the settings the app would not know of it any more */
-    g_cfgDirty = false;
-    saveConfigNow();
     APT_HardwareResetAsync();   /* the system reads the RTC when it starts */
     return true;
 }
@@ -7584,10 +7663,15 @@ static void playLogThread(void* arg)
             u64 at = g_homeAt, back = g_homeBackAt;
             g_homeAt = 0;
             /* (not while the connection is gone: the game may have ended before - see g_playEndAt) */
-            if (g_playLog && g_playLogOpen && !g_playEndAt && back > at && back / 60000 != at / 60000)
+            if (g_playLog && g_playLogOpen && !g_playEndAt && back > at)
             {
-                g_noteAt = at;
-                playNote(PLAY_LEAVE, g_playLogOpen, NULL);
+                /* (the return always: the system notes this app as in front again, and without
+                   the game's own note the rest of the game counted for this app) */
+                if (back / 60000 != at / 60000)
+                {
+                    g_noteAt = at;
+                    playNote(PLAY_LEAVE, g_playLogOpen, NULL);
+                }
                 g_noteAt = back;
                 playNote(PLAY_JUMP_TO, g_playLogOpen, NULL);
                 g_noteAt = 0;
@@ -7739,6 +7823,19 @@ static int archiveSync(void)
             f = NULL;
         }
     }
+    if (!f)
+    {
+        /* gone, but its copy is there: that one goes on (a new one would hold only the 3DS's
+           last 73000 entries, and then replace the copy) */
+        struct stat c;
+        if (stat(ARC("playhistory-copy.bin"), &c) == 0 && c.st_size > 16)
+        {
+            remove(ARC("playhistory.bin"));
+            if (rename(ARC("playhistory-copy.bin"), ARC("playhistory.bin")) == 0) f = fopen(ARC("playhistory.bin"), "r+b");
+            if (!f) { free(ring); g_arcFail = "bringing back playhistory-copy.bin"; return -1; }
+            playCheckLog("archive: playhistory.bin was gone - its copy taken\n");
+        }
+    }
     if (f)
     {
         u8 h[16];
@@ -7874,6 +7971,12 @@ static Result sysSaveRead(u32 saveId, const char* name, u8** out, u32* size)
 }
 
 /* writes a file only if it is new or different (new file, then renamed over the old one) */
+/* a save on its way from a PC goes first: the SD card does one thing at a time */
+static void arcYield(void)
+{
+    while (g_saveWriting && !g_arcHurry && g_running) svcSleepThread(20000000LL);
+}
+
 static bool writeIfChanged(const char* path, const u8* data, u32 size)
 {
     FILE* f = fopen(path, "rb");
@@ -7895,7 +7998,14 @@ static bool writeIfChanged(const char* path, const u8* data, u32 size)
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     f = fopen(tmp, "wb");
     if (!f) return false;
-    bool ok = fwrite(data, 1, size, f) == size;
+    setvbuf(f, NULL, _IONBF, 0);
+    bool ok = true;
+    for (u32 pos = 0; ok && pos < size; pos += 0x10000)
+    {
+        const u32 n = size - pos > 0x10000 ? 0x10000 : size - pos;
+        arcYield();
+        ok = fwrite(data + pos, 1, n, f) == n;
+    }
     if (fclose(f) != 0) ok = false;
     if (ok) { remove(path); rename(tmp, path); }
     else remove(tmp);
@@ -8785,6 +8895,9 @@ static void socTeardown(void* arg)
     if (g_socUp) { g_socUp = false; socExit(); }
 }
 
+/* the GBA settings in the menu: with a GBA game, or without a game in the GBA tab */
+static bool gbaHere(void) { return g_gameStarted ? gbaActive() : g_tab == 2; }
+
 int main(int argc, char** argv)
 {
     g_appStart = osGetTime();
@@ -9531,7 +9644,7 @@ int main(int argc, char** argv)
             if (!g_linkMenuOpen) g_menuOpen = true;
         }
         /* a save that never got swapped in (connection lost) does not block quitting forever */
-        if (g_saveWriting && osGetTime() - g_saveWriteTime > 15000) g_saveWriting = false;
+        if (g_saveWriting && osGetTime() - g_saveWriteTime > 60000) g_saveWriting = false;
 
 
         /* a PC wants this console's newest play time: the archive once more (not while a game
@@ -9886,21 +9999,21 @@ int main(int argc, char** argv)
         int bakLib = -1;
         bool azRuns = native ? g_gameStarted : g_saved[1].started;
         if (!azRuns && g_tab == 1 && menuCursor >= 0 && menuCursor < g_libCount && g_lib[menuCursor].path) bakLib = menuCursor;
-        if (g_tab == 1) bakGame = -1;   /* the 3DS list: Azahar's backups */
+        if (bakGame >= 0) bakLib = -1;   /* (the running game's come first, whichever list is open) */
         if (bakGame >= 0 && g_connected[bakCi] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         else if (bakLib >= 0 && g_connected[1] && !g_launchPending) items[itemCount++] = MI_BACKUPS;
         /* screenshot: melonDS and Azahar (both save it on the PC) */
         if (playing && g_tcpConnected) items[itemCount++] = MI_SHOT;
-        if (!gbaActive()) items[itemCount++] = MI_SHOTMODE;   /* (GBA: one screen only) */
+        if (!gbaHere()) items[itemCount++] = MI_SHOTMODE;   /* (GBA: one screen only) */
         /* picture: both screens (3DS games from Azahar, DS games from melonDS); the DS sizes
            only where DS games are - melonDS runs one, or the DS list is open */
-        if (!gbaActive()) items[itemCount++] = MI_BOTTOM;   /* (a GBA game: only on the top screen) */
+        if (!gbaHere()) items[itemCount++] = MI_BOTTOM;   /* (a GBA game: only on the top screen) */
         items[itemCount++] = MI_TOPVIDEO;
         bool dsHere = g_connected[0] && (g_gameStarted ? g_client == LINK_CLIENT_MELONDS : g_tab == 0);
         if (dsHere) items[itemCount++] = MI_DISPLAY;
-        if (dsHere || gbaActive()) items[itemCount++] = MI_TOPSIZE;
+        if (dsHere || gbaHere()) items[itemCount++] = MI_TOPSIZE;
         if (videoWanted()) items[itemCount++] = MI_PACE;
-        if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
+        if (g_mvdReady && videoWanted()) items[itemCount++] = MI_GLITCH;
         /* this 3DS */
         items[itemCount++] = MI_STATUSBAR;
         items[itemCount++] = MI_FFTAP;
@@ -10020,7 +10133,7 @@ int main(int argc, char** argv)
                 case MI_GAMES: g_linkMenuOpen = false; g_menuOpen = true; break;
                 case MI_DISPLAY: g_zoom = !g_zoom; break;
                 case MI_TOPSIZE:
-                    if (gbaActive()) g_gbaZoom = (g_gbaZoom + 1) % 3;
+                    if (gbaHere()) g_gbaZoom = (g_gbaZoom + 1) % 3;
                     else g_topZoom = (g_topZoom + 1) % 3;
                     saveConfig();
                     break;
@@ -10049,7 +10162,7 @@ int main(int argc, char** argv)
                     break;
                 case MI_TOPVIDEO:
                     /* on -> off -> off (dark) -> on */
-                    if (gbaActive()) g_gbaTop = (g_gbaTop + 1) % GBATOP_COUNT;
+                    if (gbaHere()) g_gbaTop = (g_gbaTop + 1) % GBATOP_COUNT;
                     else if (g_topVideo) { g_topVideo = false; g_topDark = false; }
                     else if (!g_topDark) g_topDark = true;
                     else { g_topVideo = true; g_topDark = false; }
@@ -10131,7 +10244,7 @@ int main(int argc, char** argv)
                 else if (!clockAction(cl[clockCursor]))
                 {
                     GLOCK();
-                    snprintf(g_statusText, sizeof(g_statusText), "%s", T(S_C_NOCHANGE));
+                    snprintf(g_statusText, sizeof(g_statusText), "%s", T(g_clockFailed ? S_C_FAIL : S_C_NOCHANGE));
                     GUNLOCK();
                 }
             }
@@ -10372,8 +10485,17 @@ int main(int argc, char** argv)
         setLine(6, "%-12s %s%-12.12s\x1b[0m %-8s %s%s", T(S_CONTROLS), in.haveUdpPeer ? "\x1b[32m" : "\x1b[90m",
                 in.haveUdpPeer ? T(S_ACTIVE) : "-", T(S_PICTURE), haveVideo ? "\x1b[32m" : "\x1b[90m", haveVideo ? "ok" : "-");
         setLine(7, "\x1b[90m%.49s", xi);
-        setLine(8, "\x1b[33m%.49s", status);
-        setLine(9, "\x1b[90m%.49s", xi2);
+        /* (a long message from the PC goes on in the next line) */
+        size_t cut = strlen(status);
+        if (cut > 49)
+        {
+            cut = 49;
+            while (cut > 20 && status[cut] != ' ') cut--;
+            if (status[cut] != ' ') cut = 49;
+        }
+        setLine(8, "\x1b[33m%.*s", (int)cut, status);
+        if (status[cut]) setLine(9, "\x1b[33m%.49s", status + cut + (status[cut] == ' '));
+        else setLine(9, "\x1b[90m%.49s", xi2);
 
         if (askActive || localAsk != LA_NONE)
         {
@@ -10429,7 +10551,25 @@ int main(int argc, char** argv)
                     snprintf(lines[count++], 52, "%.49s", g_restoreIdx < g_bakCount ? g_bakLines[g_restoreIdx] : "");
                     GUNLOCK();
                     snprintf(lines[count++], 52, "%.49s", T(S_D_RESTORE_1));
-                    if (g_gameStarted) snprintf(lines[count++], 52, "%.49s", T(S_D_RESTORE_2));
+                    {
+                        /* the PC ends a game only if the backup is its own: that emulator, that game */
+                        GLOCK();
+                        const int bc = g_bakClient;
+                        const char* run = bc == CI(g_client) ? (g_gameStarted ? g_currentGame : "")
+                                                             : g_saved[bc].started ? g_saved[bc].game : "";
+                        const char* bf = strrchr(g_bakRom, '/');
+                        bf = bf ? bf + 1 : g_bakRom;
+                        const size_t bl = strlen(bf);
+                        const bool ends = bl > 4 && strlen(run) == bl - 4 && strncmp(bf, run, bl - 4) == 0;
+                        GUNLOCK();
+                        if (ends)
+                        {
+                            char l[160];
+                            snprintf(l, sizeof(l), "%s", T(S_D_RESTORE_2));
+                            putEmulatorNameAs(l, sizeof(l), clientName(bc));
+                            snprintf(lines[count++], 52, "%.49s", l);
+                        }
+                    }
                     snprintf(a, sizeof(a), "%s", T(S_D_RESTORE_A));
                     snprintf(b, sizeof(b), "%s", T(S_D_BACK));
                     break;
@@ -10510,12 +10650,12 @@ int main(int argc, char** argv)
                 case MI_DISPLAY: snprintf(label, sizeof(label), "%s: %s", T(S_M_DISPLAY), zoom ? T(S_ENLARGED) : T(S_ORIGINAL)); break;
                 case MI_BOTTOM: snprintf(label, sizeof(label), "%s: %s", T(S_M_BOTTOM), g_videoOff ? T(S_OFF_TOUCH) : T(S_ON)); break;
                 case MI_TOPVIDEO: snprintf(label, sizeof(label), "%s: %s", T(S_M_TOPVIDEO),
-                                           (gbaActive() ? g_gbaTop == GBATOP_ON : g_topVideo) ? T(S_ON) :
-                                           (gbaActive() ? g_gbaTop == GBATOP_DARK : g_topDark) ? T(S_OFF_DARK) : T(S_OFF)); break;
+                                           (gbaHere() ? g_gbaTop == GBATOP_ON : g_topVideo) ? T(S_ON) :
+                                           (gbaHere() ? g_gbaTop == GBATOP_DARK : g_topDark) ? T(S_OFF_DARK) : T(S_OFF)); break;
                 case MI_TOPSIZE:
                 {
-                    const int z = gbaActive() ? g_gbaZoom : g_topZoom;
-                    snprintf(label, sizeof(label), "%s: %s", gbaActive() ? T(S_M_GBASIZE) : T(S_M_TOPSIZE),
+                    const int z = gbaHere() ? g_gbaZoom : g_topZoom;
+                    snprintf(label, sizeof(label), "%s: %s", gbaHere() ? T(S_M_GBASIZE) : T(S_M_TOPSIZE),
                              z == 2 ? T(S_FULLSCREEN) : z ? T(S_ENLARGED) : T(S_ORIGINAL));
                     break;
                 }
