@@ -31,7 +31,7 @@ bekommen.
 | HOME | 3DS-Link-Menü (das Spiel bekommt die Taste nie) |
 | HOME im Menü | HOME-Menü des 3DS; dort bringt HOME die App wieder zurück |
 | L + R + A | bestätigt alles, was sich nicht rückgängig machen lässt (anderes Spiel, Spiel beenden, Backup laden, App beenden) – B geht zurück |
-| ZL + ZR zusammen | Vorspulen (das Spiel bekommt dann keine der beiden Tasten) |
+| ZL + ZR zusammen | Vorspulen, solange gehalten (das Spiel bekommt dann keine der beiden Tasten); zweimal kurz getippt bleibt es an, bis du noch einmal tippst |
 | Steuerkreuz hoch/runter halten | läuft schnell durch Listen und Menüs |
 | nur in melonDS-Spielen | ZR allein Vorspulen, ZL Bildschirme tauschen, C-Stick runter Spieleliste, C-Stick hoch DS-Größe unten |
 
@@ -40,7 +40,7 @@ bekommen.
 - Screenshot: Screenshot machen · was er zeigt (beide Bildschirme, nur oben, nur unten, getrennt)
 - Bild: Bild unten an/aus (Touch geht weiter) · Bild oben an / aus / aus (dunkel) ·
   DS-Größe unten/oben · Bild-Takt (gleichmäßig, schnell, ruhig) · Bildfehler
-- 3DS: Akku/WLAN oben · Ton beim Vorspulen · Spiel im Menü pausieren
+- 3DS: Akku/WLAN oben · Vorspulen mit Doppeltipp an/aus · Ton beim Vorspulen · Spiel im Menü pausieren
 - Uhrzeit · Spielzeit · Sprache · App beenden
 
 **Spieleliste:** L/R wechselt zwischen „DS – melonDS“ und „3DS – Azahar“. A startet,

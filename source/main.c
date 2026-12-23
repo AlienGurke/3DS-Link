@@ -215,7 +215,7 @@ enum StrId
     S_M_PLAYTIME, S_T_COPYPC, S_T_PCS, S_T_MINE, S_T_FOREIGN, S_T_NOPCS, S_T_HINT,
     S_D_NEWPC_T, S_D_NEWPC_1, S_D_NEWPC_A, S_D_NEWPC_B, S_D_NEWPC_X,
     S_D_PCDEL_T, S_D_PCDEL_1, S_D_PCDEL_A, S_X_HINT,
-    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
+    S_M_TOPVIDEO, S_M_TOPSIZE, S_FULLSCREEN, S_M_FFSOUND, S_M_FFTAP, S_PACE_SMOOTH, S_M_MENUPAUSE, S_OFF_TOUCH, S_OFF_DARK, S_T_PLAYLOG,
     S_ONLY_3DS,
     S_TAB_GBA, S_NEED_MGBA, S_NO_GBA,
     S_M_GBASIZE, S_HINT_CSTICK_GBA,
@@ -269,7 +269,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "No, someone else's PC (only play)", "Ask later",
         "Delete the play time of this PC?", "From the SD card, then it exchanges nothing",
         "Delete", "A / B / X: choose",
-        "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding",
+        "Top screen picture", "Top DS size", "Full screen (stretched)", "Sound while fast forwarding", "Fast forward by double tap",
         "smooth", "Pause the game in this menu", "off (touch still works)", "off (dark)", "Play time into the 3DS Activity Log",
         "Only on this 3DS - not in Azahar's game list",
         "GBA - mGBA", "To start a GBA game: connect mGBA-Link", "No .gba files found (/roms/gba).",
@@ -322,7 +322,7 @@ static const char* const g_strs[LANG_COUNT][S_COUNT] = {
         "Nein, fremder PC (nur spielen)", "Später fragen",
         "Spielzeit dieses PCs löschen?", "Von der SD-Karte, danach tauscht er nichts aus",
         "Löschen", "A / B / X: wählen",
-        "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen",
+        "Bild oben", "DS-Größe oben", "Ganzer Bildschirm (gestreckt)", "Ton beim Vorspulen", "Vorspulen mit Doppeltipp",
         "ruhig", "Spiel im Menü pausieren", "aus (Touch geht weiter)", "aus (dunkel)", "Spielzeit ins Aktivitätslog des 3DS",
         "Nur auf diesem 3DS – nicht in Azahars Spieleliste",
         "GBA - mGBA", "Für GBA-Spiele: mGBA-Link verbinden", "Keine .gba-Dateien gefunden (/roms/gba).",
@@ -360,7 +360,7 @@ static const char* const g_strKeys[] = {
     "menu_playtime", "playtime_copy_pc", "playtime_pcs", "playtime_mine", "playtime_foreign",
     "playtime_no_pcs", "playtime_hint", "newpc_title", "newpc_question", "newpc_mine", "newpc_foreign",
     "newpc_later", "pcdel_title", "pcdel_note", "pcdel_confirm", "abx_hint",
-    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
+    "menu_top_picture", "menu_top_size", "full_screen", "menu_ff_sound", "menu_ff_tap", "pace_smooth", "menu_pause", "off_touch", "off_dark", "time_playlog",
     "only_3ds",
     "tab_gba", "need_mgba", "no_gba",
     "menu_gba_size", "hint_cstick_gba",
@@ -4492,6 +4492,8 @@ static volatile int g_topZoom = 1;
 static volatile int g_gbaZoom = 1;
 /* sound while the PC fast forwards (ZL+ZR, melonDS also ZR); off: muted meanwhile */
 static volatile bool g_ffSound = true;
+/* the fast forward keys tapped twice: it stays on until the next tap */
+static volatile bool g_ffTap = true;
 static volatile bool g_menuPause = true;   /* the game pauses on the PC while the menu is open */
 /* without a picture the bottom screen is dark; it shows the DS size only while the menu's
    cursor is on that setting */
@@ -6174,6 +6176,48 @@ static const char* volatile g_stallStage = NULL;
 static volatile u64 g_stallFrom = 0;
 #define STAGE(s) (g_mainStage = (s))
 
+/* Fast forward: held as ever (ZL + ZR; in DS and GBA games ZR alone too), or tapped twice - then
+   it stays on until the next tap, the end of the game, another emulator or the lid. Takes the
+   keys out of `keys` that the PC must not see. (the input thread, every round) */
+static bool fastForwardKeys(bool both, u32 held, u32* keys)
+{
+    static bool was = false, latched = false, ignore = false, shortTap = false;
+    static u64 pressedAt = 0, releasedAt = 0, lastRound = 0;
+    static u32 client = 0;
+    const u64 now = osGetTime();
+    const bool azahar = g_client == LINK_CLIENT_AZAHAR;
+    const bool down = both || (!azahar && (held & KEY_ZR));
+    if (client != g_client || now - lastRound > 1000)
+    {
+        /* another emulator, or no connection meanwhile */
+        client = g_client;
+        latched = shortTap = false;
+    }
+    lastRound = now;
+    if (!g_ffTap || !g_gameStarted || g_lidClosed) latched = shortTap = false;
+    if (down && !was)
+    {
+        pressedAt = now;
+        if (latched) { latched = false; ignore = true; }   /* this tap only ends it */
+        else if (g_ffTap && shortTap && now - releasedAt <= 350) latched = true;
+    }
+    else if (!down && was)
+    {
+        shortTap = !ignore && !latched && now - pressedAt <= 300;
+        ignore = false;
+        releasedAt = now;
+    }
+    was = down;
+    if (ignore) *keys &= ~(u32)KEY_ZR;   /* (melonDS and mGBA take ZR themselves) */
+    /* DS games: ZL alone swaps the screens - a moment later, in case ZR follows (nobody hits
+       both in the same millisecond) */
+    static u64 zlAt = 0;
+    if (!(held & KEY_ZL)) zlAt = 0;
+    else if (!zlAt) zlAt = now;
+    if (!azahar && zlAt && now - zlAt < 50) *keys &= ~(u32)KEY_ZL;
+    return latched || (down && !ignore);
+}
+
 static void inputThread(void* arg)
 {
     (void)arg;
@@ -6436,13 +6480,14 @@ static void inputThread(void* arg)
             p.keys = gameKeys;
             /* ZL + ZR together: the PC fast forwards (Azahar's turbo, melonDS's fast forward)
                while they are held - the game gets neither of them meanwhile */
-            const bool fastFwd = (gameKeys & KEY_ZL) && (gameKeys & KEY_ZR);
+            const bool ffBoth = (gameKeys & KEY_ZL) && (gameKeys & KEY_ZR);
             /* until both are let go: letting go of one first does not hand the other to the
                game (melonDS: ZL alone swaps the screens) */
             static bool ffHeld = false;
-            if (fastFwd) ffHeld = true;
+            if (ffBoth) ffHeld = true;
             else if (!(gameKeys & (KEY_ZL | KEY_ZR))) ffHeld = false;
             if (ffHeld) p.keys &= ~(u32)(KEY_ZL | KEY_ZR);
+            const bool fastFwd = fastForwardKeys(ffBoth, gameKeys, &p.keys);
             p.cpadX = cpad.dx;
             p.cpadY = cpad.dy;
             p.touchX = touch.px;
@@ -7002,6 +7047,7 @@ static void loadConfig(void)
         char dir[128];
         if (sscanf(line, "zoom=%d", &v) == 1) g_zoom = v != 0;
         if (sscanf(line, "ffsound=%d", &v) == 1) g_ffSound = v != 0;
+        if (sscanf(line, "fftap=%d", &v) == 1) g_ffTap = v != 0;
         else if (sscanf(line, "menupause=%d", &v) == 1) g_menuPause = v != 0;
         if (sscanf(line, "topzoom=%d", &v) == 1) g_topZoom = v < 0 ? 0 : v > 2 ? 2 : v;
         if (sscanf(line, "fullnames=%d", &v) == 1) g_fullNames = v != 0;
@@ -7094,6 +7140,7 @@ static void saveConfigLocked(void)
     fprintf(f, "gbazoom=%d\n", g_gbaZoom);
     fprintf(f, "fullnames=%d\n", g_fullNames ? 1 : 0);
     fprintf(f, "ffsound=%d\n", g_ffSound ? 1 : 0);
+    fprintf(f, "fftap=%d\n", g_ffTap ? 1 : 0);
     fprintf(f, "menupause=%d\n", g_menuPause ? 1 : 0);
     fprintf(f, "videooff=%d\n", g_videoOff ? 1 : 0);
     fprintf(f, "shotmode=%d\n", g_shotMode);
@@ -9809,7 +9856,7 @@ int main(int argc, char** argv)
         }
 
         /* the menu: only what makes sense right now */
-        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_NAMES, MI_LANG, MI_STOP, MI_QUIT };
+        enum { MI_BACK, MI_GAMES, MI_SHOT, MI_SHOTMODE, MI_BACKUPS, MI_DISPLAY, MI_TOPSIZE, MI_BOTTOM, MI_TOPVIDEO, MI_STATUSBAR, MI_GLITCH, MI_PACE, MI_FFSOUND, MI_FFTAP, MI_MENUPAUSE, MI_CLOCK, MI_PLAYLOG, MI_NAMES, MI_LANG, MI_STOP, MI_QUIT };
         int items[32], itemCount = 0;   /* (every MI_* at most once) */
         bool playing = g_gameStarted && !g_launchPending;
         /* game */
@@ -9856,6 +9903,7 @@ int main(int argc, char** argv)
         if (g_mvdReady && g_client == LINK_CLIENT_AZAHAR) items[itemCount++] = MI_GLITCH;
         /* this 3DS */
         items[itemCount++] = MI_STATUSBAR;
+        items[itemCount++] = MI_FFTAP;
         items[itemCount++] = MI_FFSOUND;
         items[itemCount++] = MI_MENUPAUSE;
         /* the rest */
@@ -9977,6 +10025,7 @@ int main(int argc, char** argv)
                     saveConfig();
                     break;
                 case MI_FFSOUND: g_ffSound = !g_ffSound; saveConfig(); break;
+                case MI_FFTAP: g_ffTap = !g_ffTap; saveConfig(); break;
                 case MI_MENUPAUSE: g_menuPause = !g_menuPause; saveConfig(); break;
                 case MI_SHOTMODE:
                     g_shotMode = (g_shotMode + 1) % LINK_SHOT_MODES;
@@ -10471,6 +10520,7 @@ int main(int argc, char** argv)
                     break;
                 }
                 case MI_FFSOUND: snprintf(label, sizeof(label), "%s: %s", T(S_M_FFSOUND), g_ffSound ? T(S_ON) : T(S_OFF)); break;
+                case MI_FFTAP: snprintf(label, sizeof(label), "%s: %s", T(S_M_FFTAP), g_ffTap ? T(S_ON) : T(S_OFF)); break;
                 case MI_MENUPAUSE: snprintf(label, sizeof(label), "%s: %s", T(S_M_MENUPAUSE), g_menuPause ? T(S_ON) : T(S_OFF)); break;
                 case MI_STATUSBAR: snprintf(label, sizeof(label), "%s: %s", T(S_M_STATUSBAR), g_statusBar ? T(S_ON) : T(S_OFF)); break;
                 case MI_GLITCH: snprintf(label, sizeof(label), "%s: %s", T(S_M_GLITCH), g_allowGlitch ? T(S_GLITCH_ALLOW) : T(S_GLITCH_NEVER)); break;
