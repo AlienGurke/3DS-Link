@@ -694,6 +694,7 @@ static volatile int g_slotCi[SERVER_SLOTS] = { -1, -1, -1, -1 };   /* the emulat
 static LightLock g_slotLock;                                       /* the connections' table (see slotClose) */
 static volatile int g_slotFd[SERVER_SLOTS];
 static volatile u32 g_slotGen[SERVER_SLOTS];
+static volatile u32 g_slotId[SERVER_SLOTS];   /* which emulator window that is (LINK_CMD_HELLO; 0: not told) */
 
 /* (server threads) a pass for one call on the connection `fd` - not for a whole command or
    connection any more: a command reading the SD card or waiting for the command lock held
@@ -1686,6 +1687,7 @@ static bool sdExists(const char* sdPath)
 }
 
 /* the user picked a game of the list shown: prepare the event melonDS (DS) or mGBA (GBA) will fetch */
+static LightLock g_cmdLock;   /* (below, with the connections) */
 static void requestLaunch(int idx)
 {
     if (idx < 0 || idx >= g_gameCount) return;
@@ -1707,14 +1709,21 @@ static void requestLaunch(int idx)
            or right next to the ROM */
         snprintf(save, sizeof(save), "%.100s/saves/%.140s.sav", g_romDir, base);
         snprintf(alt, sizeof(alt), "%.100s/%.140s.sav", g_romDir, base);
-        if (!sdExists(save))
+        /* only while no command runs: in the middle of LINK_CMD_REPLACE the save is away for a
+           moment, too - the old one put back then would replace the new one that just came (a
+           rename replaces files here). Busy: the PC looks again itself, after that */
+        if (!sdExists(save) && LightLock_TryLock(&g_cmdLock) == 0)
         {
-            /* (power gone while a new save was swapped in: the old one waits as .old) */
-            char fs[LINK_MAX_PATH + 8];
-            snprintf(fs, sizeof(fs), "sdmc:%s", save);
-            recoverOld(fs);
+            if (!sdExists(save))
+            {
+                /* (power gone while a new save was swapped in: the old one waits as .old) */
+                char fs[LINK_MAX_PATH + 8];
+                snprintf(fs, sizeof(fs), "sdmc:%s", save);
+                recoverOld(fs);
+            }
+            if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
+            LightLock_Unlock(&g_cmdLock);
         }
-        if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
     }
 
     char full[LINK_MAX_PATH + 8];
@@ -2665,11 +2674,14 @@ static void closeLinkArchive(void)
 static bool openLinkArchive(const LinkArchiveReq* req, FS_Archive* arch)
 {
     if (g_arcOpen && g_arcKey.archive == req->archive && g_arcKey.mediaType == req->mediaType &&
-        g_arcKey.lowId == req->lowId && g_arcKey.highId == req->highId)
+        g_arcKey.lowId == req->lowId && g_arcKey.highId == req->highId &&
+        (g_arcUser == g_cmdSlot || !g_arcDirty))
     {
+        /* (the emulator may have connected again: its new slot owns it. Not with an unfinished
+           write of the old connection in it - the PC never goes on with one, and would read the
+           mix as the save: dropped below, opened anew) */
         *arch = g_arcHandle;
-        g_arcUser = g_cmdSlot;   /* (the emulator may have connected again: its new slot owns it,
-                                    the old slot's end must not drop the unfinished write) */
+        g_arcUser = g_cmdSlot;
         return true;
     }
     closeLinkArchive();
@@ -2729,14 +2741,31 @@ static bool handleCommand(int fd, const LinkHeader* h, uint8_t* payload, int* ci
         {
             uint32_t client = (h->len >= 8) ? ((uint32_t*)payload)[1] : LINK_CLIENT_MELONDS;
             if (client != LINK_CLIENT_AZAHAR && client != LINK_CLIENT_MGBA) client = LINK_CLIENT_MELONDS;
+            /* the same emulator is connected from another window or PC, and this one only comes
+               back by itself: it waits (each used to replace the other, 20 times a second,
+               25.12.). One that was just started still takes over */
+            const uint32_t id = (h->len >= 16) ? ((uint32_t*)payload)[2] : 0;
+            const bool polite = h->len >= 16 && (((uint32_t*)payload)[3] & LINK_HELLOREQ_POLITE);
+            bool busy = false;
+            LightLock_Lock(&g_slotLock);
+            for (int o = 0; o < SERVER_SLOTS && polite && id; o++)
+                busy |= o != t_connSlot && g_slotCi[o] == CI(client) && g_slotFd[o] >= 0 &&
+                        g_slotGen[o] == g_sockGen && g_slotId[o] != id;   /* (0: an older version) */
+            if (!busy)
+            {
+                /* (with the slot, under the lock: the end of its old connection looks whether it
+                   is here again, and two that ask at once do not both get in) */
+                if (t_connSlot >= 0)
+                {
+                    g_slotId[t_connSlot] = id;
+                    g_slotCi[t_connSlot] = CI(client);
+                }
+                g_connected[CI(client)] = true;
+            }
+            LightLock_Unlock(&g_slotLock);
+            if (busy) return sendResponse(fd, h, LINK_ERR_BUSY, &r, sizeof(r));
             *ci = CI(client);
             if (!videoWantedBy(*ci)) r.flags |= LINK_HELLO_VIDEO_OFF;
-            /* (with the slot, under the lock: the end of its old connection looks whether it is
-               here again) */
-            LightLock_Lock(&g_slotLock);
-            if (t_connSlot >= 0) g_slotCi[t_connSlot] = *ci;
-            g_connected[*ci] = true;
-            LightLock_Unlock(&g_slotLock);
             /* a game picked here that this emulator had fetched long ago: it knows nothing of it
                any more (started anew) - no waiting for it. (Within the first 30 s it may just
                have connected again while it gets the game: that one still starts) */
@@ -4490,6 +4519,7 @@ static bool serverRound(const int slot, u8* payload, u32* genp)
     bool still = false;   /* (it reconnected on another slot already) */
     LightLock_Lock(&g_slotLock);
     g_slotCi[slot] = -1;
+    g_slotId[slot] = 0;
     if (ci >= 0)
     {
         for (int o = 0; o < SERVER_SLOTS; o++) still |= g_slotCi[o] == ci;
@@ -10389,7 +10419,8 @@ int main(int argc, char** argv)
                     g_haveResumeEv |= (u8)(1u << g_tab);
                 }
                 else if (tabNotActive) { if (g_tab == 1) { requestLaunchLib(menuCursor); saveConfig(); } else { requestLaunch(menuCursor); saveConfig(); } }
-                else if (g_gameStarted && strcmp(base, g_currentGame) == 0)
+                else if (g_gameStarted && strcmp(base, g_currentGame) == 0 &&
+                         !(g_launchPending && osGetTime() - g_launchAt > 30000))
                 {
                     /* the game that runs anyway: just go back to it, never restart it */
                     g_menuOpen = false;
@@ -10411,6 +10442,14 @@ int main(int argc, char** argv)
                 }
             }
             else if ((mk & KEY_B) && g_gameStarted) { g_menuOpen = false; g_haveResumeEv |= ACTIVE_BIT; }
+        }
+
+        /* opened again, the emulator not back yet: a menu opened or closed meanwhile stays so
+           when it is (see g_sleepRestore) */
+        if (g_sleepKeep && !g_lidClosed && !g_suspended && g_gameStarted && g_client == g_sleepClient)
+        {
+            g_sleepMenuOpen = g_menuOpen;
+            g_sleepLinkMenu = g_linkMenuOpen;
         }
 
         STAGE("top screen text");
