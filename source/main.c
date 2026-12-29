@@ -1709,20 +1709,25 @@ static void requestLaunch(int idx)
            or right next to the ROM */
         snprintf(save, sizeof(save), "%.100s/saves/%.140s.sav", g_romDir, base);
         snprintf(alt, sizeof(alt), "%.100s/%.140s.sav", g_romDir, base);
-        /* only while no command runs: in the middle of LINK_CMD_REPLACE the save is away for a
-           moment, too - the old one put back then would replace the new one that just came (a
-           rename replaces files here). Busy: the PC looks again itself, after that */
-        if (!sdExists(save) && LightLock_TryLock(&g_cmdLock) == 0)
+        if (!sdExists(save))
         {
-            if (!sdExists(save))
+            char old[LINK_MAX_PATH + 8];
+            snprintf(old, sizeof(old), "%s.old", save);
+            if (sdExists(old))
             {
-                /* (power gone while a new save was swapped in: the old one waits as .old) */
-                char fs[LINK_MAX_PATH + 8];
-                snprintf(fs, sizeof(fs), "sdmc:%s", save);
-                recoverOld(fs);
+                /* power gone while a new save was swapped in: the old one waits as .old. Or that
+                   is happening right now (LINK_CMD_REPLACE): then it must not be put back over the
+                   new one (a rename replaces files here) - so only while no command runs. Busy:
+                   the path stays, the PC's LINK_CMD_STAT puts it back after that */
+                if (LightLock_TryLock(&g_cmdLock) == 0)
+                {
+                    char fs[LINK_MAX_PATH + 8];
+                    snprintf(fs, sizeof(fs), "sdmc:%s", save);
+                    if (!sdExists(save)) recoverOld(fs);
+                    LightLock_Unlock(&g_cmdLock);
+                }
             }
-            if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
-            LightLock_Unlock(&g_cmdLock);
+            else if (!sdExists(save) && sdExists(alt)) snprintf(save, sizeof(save), "%s", alt);
         }
     }
 
